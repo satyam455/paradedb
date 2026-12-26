@@ -68,7 +68,8 @@ const PENDING_PER_PAGE: usize = bm25_max_free_space() / size_of::<MutableXmaxEnt
 // An append can overshoot the freeze threshold by one batch.
 const MUTABLE_ROWS: usize = SEGMENT_ROWS - PENDING_PER_PAGE;
 
-/// One deletion in the xmax index's mutable segment.
+/// A deletion waiting to be flushed. We keep the command ID so later statements in the same
+/// transaction can see the delete.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C, packed)]
 struct MutableXmaxEntry {
@@ -79,6 +80,7 @@ struct MutableXmaxEntry {
 }
 
 impl From<MutableXmaxEntry> for PgItem {
+    /// Copy the deletion into PostgreSQL memory so it can be added to a page.
     fn from(mut event: MutableXmaxEntry) -> Self {
         let size = size_of::<MutableXmaxEntry>();
         let ptr = unsafe { PgMemoryContexts::CurrentMemoryContext.copy_ptr_into(&mut event, size) };
@@ -87,6 +89,7 @@ impl From<MutableXmaxEntry> for PgItem {
 }
 
 impl From<PgItem> for MutableXmaxEntry {
+    /// Read a deletion from a page where the bytes may be unaligned.
     fn from(PgItem(ptr, size): PgItem) -> Self {
         assert_eq!(size, size_of::<Self>());
         pod_read_unaligned(unsafe { slice::from_raw_parts(ptr.cast(), size) })
@@ -94,6 +97,8 @@ impl From<PgItem> for MutableXmaxEntry {
 }
 
 impl MutableXmaxEntry {
+    /// Check the deleting transaction and, if needed, its parent. Reuse the result for other rows
+    /// deleted by the same transaction.
     fn resolve(self, outcomes: &mut HashMap<u64, Outcome>) -> Outcome {
         if self.xmax == 0 {
             return Outcome::Committed;
@@ -110,6 +115,7 @@ impl MutableXmaxEntry {
     }
 }
 
+/// We keep the deleting transaction ID because older snapshots may still see the row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Pod, Zeroable)]
 #[repr(C)]
 struct Committed {
@@ -117,21 +123,27 @@ struct Committed {
     snapshot_xid: u64,
 }
 
-/// Each index that checks visibility independently keeps its own deletion history.
+/// Each search index keeps its own record of which rows were deleted and when. Looking up a row
+/// by its CTID lets us apply deletes without rewriting search segments.
 pub struct XmaxDirectory<'a> {
     index: &'a PgSearchRelation,
     root: BlockNumber,
 }
 
+/// Why we are flushing deletes and how much work to do.
 pub enum XmaxMaintenance<'a> {
+    /// Flush at most one sealed segment during a write.
     Foreground,
+    /// Flush segments whose row counts have stayed the same since the last check.
     Idle(&'a HashMap<SegmentId, usize>),
+    /// Process all pending segments, leaving unresolved deletes for later.
     Flush,
-    /// Remove dead CTIDs after publishing permanent masks and draining old readers.
+    /// Remove dead CTIDs once search segments hide them permanently and old readers finish.
     Vacuum(&'a dyn Fn(u64) -> bool),
 }
 
 impl<'a> XmaxDirectory<'a> {
+    /// Store the row location (CTID) and deleting transaction (xmax) in CTID order.
     pub(crate) fn metadata() -> IndexMeta {
         let mut schema = Schema::builder();
         schema.add_u64_field(DeleteSegment::CTID, FAST);
@@ -155,7 +167,7 @@ impl<'a> XmaxDirectory<'a> {
         }
     }
 
-    /// Called once on a fresh index generation before admitting writers.
+    /// Set up the deletion directory for a new index before writes begin.
     pub fn create(index: &'a PgSearchRelation) -> Self {
         let segments = LinkedItemList::<SegmentMetaEntry>::create_with_fsm(index);
         let root = segments.get_header_blockno();
@@ -163,11 +175,13 @@ impl<'a> XmaxDirectory<'a> {
         Self { index, root }
     }
 
+    /// Open the directory if this index tracks its own deletions.
     pub fn open(index: &'a PgSearchRelation) -> Option<Self> {
         let root = MetaPage::open(index).visibility_root()?;
         Some(Self { index, root })
     }
 
+    /// Lock the list of segments for reading so their pages cannot be reused while we copy them.
     fn reader(&self) -> XmaxReader<'a> {
         let guard = MetaPage::open(self.index)
             .page_lock(self.root, pg_sys::AccessShareLock as _, false)
@@ -193,7 +207,7 @@ impl<'a> XmaxDirectory<'a> {
         }
     }
 
-    /// Record a deletion before its transaction has committed.
+    /// Record a delete while its transaction is still open.
     pub fn retire(&self, ctid: u64, xid: FullTransactionId, cid: CommandId) {
         let snapshot_xid = unsafe { pg_sys::GetTopFullTransactionId().value };
         self.append(iter::once(MutableXmaxEntry {
@@ -204,7 +218,7 @@ impl<'a> XmaxDirectory<'a> {
         }));
     }
 
-    /// Builds and merges have already checked the deleting transactions.
+    /// Record deletes that an index build or merge has already verified.
     pub fn retire_committed(&self, deletes: &[(u64, u64)]) {
         self.append(
             deletes
@@ -218,6 +232,7 @@ impl<'a> XmaxDirectory<'a> {
         );
     }
 
+    /// Append deletes one page at a time and try to flush when a segment fills up.
     fn append(&self, mut entries: impl ExactSizeIterator<Item = MutableXmaxEntry>) {
         if entries.len() == 0 {
             return;
@@ -234,8 +249,8 @@ impl<'a> XmaxDirectory<'a> {
         }
     }
 
-    /// A compressed TidStore can hold more TIDs than fit unpacked. In that
-    /// case VACUUM falls back to testing live documents against the store.
+    /// Collect the CTIDs that VACUUM confirms are dead. If the list would exceed
+    /// maintenance_work_mem, return None so VACUUM can check documents individually.
     pub fn dead_ctids(&self, is_dead: impl Fn(u64) -> bool) -> Option<Vec<u64>> {
         const BYTES_PER_KB: usize = 1024;
         let budget =
@@ -261,6 +276,8 @@ impl<'a> XmaxDirectory<'a> {
         Some(dead)
     }
 
+    /// Flush the selected segments one writer at a time. Writes and idle checks skip this work if
+    /// another writer is busy.
     pub fn maintain(&self, mode: XmaxMaintenance<'_>) {
         let meta = MetaPage::open(self.index);
         let opportunistic = matches!(mode, XmaxMaintenance::Foreground | XmaxMaintenance::Idle(_));
@@ -293,6 +310,7 @@ impl<'a> XmaxDirectory<'a> {
         }
     }
 
+    /// Move committed deletes into Tantivy, drop aborted ones and keep unresolved ones pending.
     fn flush_segment(&self, entry: &SegmentMetaEntry, mode: &XmaxMaintenance<'_>) {
         let mut outcomes = HashMap::default();
         let mut pending = entry
@@ -344,6 +362,8 @@ impl<'a> XmaxDirectory<'a> {
             .expect("publishing xmax segment");
     }
 
+    /// Remove dead CTIDs from committed segments so old deletes cannot hide new rows that reuse
+    /// those locations.
     fn prune(&self, dead: &dyn Fn(u64) -> bool) {
         let directory = MVCCDirectory::open(self.index, IndexKind::Xmax, MvccSatisfies::Snapshot);
         let xmax = XmaxIndex::try_from(directory.clone()).expect("opening xmax index");
@@ -370,7 +390,7 @@ impl<'a> XmaxDirectory<'a> {
     }
 }
 
-/// Hold the catalog lock until the reader has copied the segment data it needs.
+/// A view of pending and committed deletes that holds the catalog lock until we finish reading.
 struct XmaxReader<'a> {
     index: &'a PgSearchRelation,
     mutable: Vec<SegmentMetaEntry>,
@@ -380,6 +400,7 @@ struct XmaxReader<'a> {
 }
 
 impl XmaxReader<'_> {
+    /// Read only the pending entries published when we opened this reader.
     fn pending(&self) -> impl Iterator<Item = MutableXmaxEntry> + '_ {
         self.mutable.iter().flat_map(|e| {
             e.mutable_entries(self.index)
@@ -387,6 +408,7 @@ impl XmaxReader<'_> {
         })
     }
 
+    /// Open the Tantivy index on first use and read one committed segment.
     fn load(&self, entry: &SegmentMetaEntry) -> DeleteSegment {
         self.committed
             .get_or_init(|| {
@@ -401,12 +423,14 @@ impl XmaxReader<'_> {
             .expect("reading xmax segment")
     }
 
+    /// Read all committed deletes for VACUUM, regardless of which ones a query can see.
     fn committed_rows(&self) -> impl Iterator<Item = Committed> + '_ {
         self.immutable
             .iter()
             .flat_map(|entry| self.load(entry).into_rows())
     }
 
+    /// Reuse cached segments and keep as many as fit in work_mem for the next query.
     fn cached_runs(&self) -> Vec<Run> {
         let mut previous = RUNS.take();
         let mut retained = Vec::new();
@@ -432,6 +456,7 @@ impl XmaxReader<'_> {
     }
 }
 
+/// The segment ID lets this PostgreSQL process reuse an immutable set of deletes across queries.
 #[derive(Eq, PartialEq)]
 enum RunKey {
     Immutable(SegmentId),
@@ -444,6 +469,7 @@ thread_local! {
 }
 
 impl MetaPage {
+    /// Wait for readers to finish copying segment data before replacing segments.
     pub(crate) fn lock_xmax_catalog(
         &self,
         catalog: &LinkedItemList<SegmentMetaEntry>,
@@ -457,13 +483,14 @@ impl MetaPage {
     }
 }
 
-/// Committed deletions live in immutable Tantivy segments sorted by CTID.
+/// A second Tantivy index in the same PostgreSQL relation, sorted by the deleted row's CTID.
 struct XmaxIndex {
     index: Index,
 }
 
 impl TryFrom<MVCCDirectory> for XmaxIndex {
     type Error = tantivy::TantivyError;
+    /// Open Tantivy on the deletion files stored in PostgreSQL.
     fn try_from(directory: MVCCDirectory) -> Result<Self, Self::Error> {
         Ok(Self {
             index: Index::open(directory)?,
@@ -471,6 +498,7 @@ impl TryFrom<MVCCDirectory> for XmaxIndex {
     }
 }
 impl XmaxIndex {
+    /// Build and merge segments in memory so only the final files go to disk.
     fn staging(&self) -> Result<Index> {
         Ok(Index::create(
             RamDirectory::create(),
@@ -479,6 +507,7 @@ impl XmaxIndex {
         )?)
     }
 
+    /// Use the segment ID and row count from PostgreSQL to open the segment in Tantivy.
     fn segment(&self, entry: &SegmentMetaEntry) -> Segment {
         self.index.segment(
             self.index
@@ -486,6 +515,7 @@ impl XmaxIndex {
         )
     }
 
+    /// Copy the compressed columns and block summary so readers can release the PostgreSQL pages.
     fn read(&self, entry: &SegmentMetaEntry) -> Result<DeleteSegment> {
         let segment = self.segment(entry);
         let mut bytes = segment
@@ -500,6 +530,7 @@ impl XmaxIndex {
         DeleteSegment::open(OwnedBytes::new(bytes))
     }
 
+    /// Estimate how much memory this segment will take in the cache.
     fn cache_bytes(entry: &SegmentMetaEntry) -> usize {
         let SegmentMetaEntryContent::Immutable(files) = entry.content else {
             unreachable!()
@@ -508,6 +539,7 @@ impl XmaxIndex {
         DeleteRun::cache_bytes(entry.max_doc() as usize, bytes)
     }
 
+    /// Write the columns and block summary to PostgreSQL before publishing the segment.
     fn persist(&self, staged: &Segment) -> Result<SegmentMeta> {
         let target = self.index.new_segment_with_id(staged.id());
         let write = |component: SegmentComponent, bytes: &[u8]| -> Result<()> {
@@ -538,6 +570,8 @@ impl XmaxIndex {
         Ok(staged.meta().clone())
     }
 
+    /// Add a batch of deletes and merge it with any segments the merge policy selects. Track
+    /// which old segments the result replaces.
     fn insert(&self, rows: &[Committed], retired: &mut HashSet<SegmentId>) -> Result<SegmentMeta> {
         const MIN_INPUTS: usize = 2;
         let mut policy = LogMergePolicy::default();
@@ -572,6 +606,7 @@ impl XmaxIndex {
         self.persist(&output)
     }
 
+    /// Remove dead CTIDs from one segment. Return None if no entries remain.
     fn prune(
         &self,
         entry: &SegmentMetaEntry,
@@ -585,6 +620,7 @@ impl XmaxIndex {
         }
     }
 
+    /// Write one Tantivy document per committed delete.
     fn build(index: &Index, rows: &[Committed]) -> Result<Segment> {
         let schema = index.schema();
         let ctid = schema.get_field(DeleteSegment::CTID)?;
@@ -597,6 +633,7 @@ impl XmaxIndex {
         pending.finalize()
     }
 
+    /// Merge segments, copying only the rows selected by each input's mask.
     fn merge(
         index: &Index,
         inputs: &[Segment],
@@ -617,7 +654,7 @@ impl XmaxIndex {
         Ok(output.with_max_doc(count))
     }
 
-    // Keep the earliest retirement for an index entry, as in the snapshot reader.
+    /// Drop dead CTIDs and keep the earliest delete for each remaining CTID.
     fn retain(
         staging: &Index,
         segment: Segment,
@@ -677,6 +714,8 @@ const SAMPLE_STRIDE: usize = 32;
 const READER_BYTES: usize = 1024;
 
 type Run = Arc<DeleteRun>;
+/// One segment of compressed CTIDs and deleting transaction IDs. Samples speed up lookups, and an
+/// optional summary lists the heap blocks that contain deletes.
 #[derive(Debug)]
 struct DeleteSegment {
     blocks: Option<OptionalIndex>,
@@ -693,6 +732,7 @@ impl DeleteSegment {
     // Worker threads share readers. BlockwiseLinearV2 has a thread-locality requirement.
     const CODECS: &[CodecType] = &[CodecType::Bitpacked, CodecType::Linear];
 
+    /// Write a segment to bytes so tests can read it back.
     #[cfg(test)]
     fn write(
         rows: impl ExactSizeIterator<Item = Committed> + Clone,
@@ -714,6 +754,7 @@ impl DeleteSegment {
         Self::append_summary(rows.map(|row| row.ctid), output)
     }
 
+    /// Read the segment and check that each row has one CTID and one deleting transaction ID.
     fn open(bytes: OwnedBytes) -> Result<Self> {
         ensure!(bytes.len() <= MAX_SEGMENT_BYTES, "oversized delete segment");
         let (columns, blocks) = Self::split_summary(bytes)?;
@@ -738,6 +779,7 @@ impl DeleteSegment {
         Ok(Self::new(column(Self::CTID)?, column(Self::XMAX)?, blocks))
     }
 
+    /// Sample evenly spaced CTIDs so a lookup only needs to search a small part of the column.
     fn new(ctids: Column<u64>, xmax: Column<u64>, blocks: Option<OptionalIndex>) -> Self {
         Self {
             blocks,
@@ -751,6 +793,7 @@ impl DeleteSegment {
         }
     }
 
+    /// Find the first row at or after this CTID, or return the row count if there is none.
     fn lower_bound(&self, ctid: u64) -> u32 {
         let end = self.samples.partition_point(|&v| v < ctid) * SAMPLE_STRIDE;
         let mut lo = end.saturating_sub(SAMPLE_STRIDE) as u32;
@@ -766,6 +809,7 @@ impl DeleteSegment {
         lo
     }
 
+    /// Read the CTID and deleting transaction ID at the same position in both columns.
     fn row(&self, doc: u32) -> Committed {
         Committed {
             ctid: self.ctids.values.get_val(doc),
@@ -773,17 +817,20 @@ impl DeleteSegment {
         }
     }
 
+    /// Read all deletes in CTID order.
     fn into_rows(self) -> impl Iterator<Item = Committed> {
         (0..self.ctids.num_docs()).map(move |doc| self.row(doc))
     }
 }
 
+/// A list of deletes sorted by CTID, split across one or more segments.
 #[derive(Debug, Default)]
 struct DeleteRun {
     segments: Vec<DeleteSegment>,
 }
 
 impl From<&[Committed]> for DeleteRun {
+    /// Use the same lookup format for sorted pending deletes as for committed deletes.
     fn from(rows: &[Committed]) -> Self {
         let column = |values: Vec<u64>| Column {
             index: ColumnIndex::Full,
@@ -806,6 +853,7 @@ impl From<&[Committed]> for DeleteRun {
 }
 
 impl DeleteRun {
+    /// Include the samples and per-segment reader costs in the cache estimate.
     fn cache_bytes(rows: usize, encoded: usize) -> usize {
         encoded
             + rows.div_ceil(SAMPLE_STRIDE) * size_of::<u64>()
@@ -813,11 +861,13 @@ impl DeleteRun {
                 * (size_of::<DeleteSegment>() + READER_BYTES + METADATA_BYTES)
     }
 
+    /// Skip segments that end before this CTID.
     fn segments_from(&self, ctid: u64) -> &[DeleteSegment] {
         let start = self.segments.partition_point(|s| s.last < ctid);
         &self.segments[start..]
     }
 
+    /// List affected blocks in this range, or return None if a summary is missing.
     fn blocks(&self, span: Range<u32>) -> Option<impl Iterator<Item = u32> + '_> {
         let segments = self.segments_from(u64::from(span.start) << u16::BITS);
         let end = segments.partition_point(|s| s.samples[0] >> u16::BITS < u64::from(span.end));
@@ -840,6 +890,7 @@ impl DeleteRun {
         )
     }
 
+    /// Find the deleting transaction for a CTID. The caller checks whether the query can see it.
     fn lookup(&self, ctid: u64) -> Option<u64> {
         let segment = self.segments_from(ctid).first()?;
         if ctid < segment.samples[0] {
@@ -849,6 +900,7 @@ impl DeleteRun {
         (segment.ctids.values.get_val(doc) == ctid).then(|| segment.xmax.values.get_val(doc))
     }
 
+    /// Read deletes between two CTIDs, including both ends.
     fn range(&self, first: u64, last: u64) -> impl Iterator<Item = Committed> + '_ {
         self.segments_from(first)
             .iter()
@@ -866,6 +918,7 @@ impl DeleteRun {
 }
 
 impl From<Vec<DeleteSegment>> for DeleteRun {
+    /// Group segments that are already in CTID order into one run.
     fn from(segments: Vec<DeleteSegment>) -> Self {
         Self { segments }
     }
@@ -878,6 +931,8 @@ const METADATA_BYTES: usize = MAX_GROUPS as usize * size_of::<[u32; 4]>();
 const SUMMARY_MAGIC: &[u8; 4] = b"XBL1";
 
 impl DeleteSegment {
+    /// Store each affected heap block once as an offset from the first block. Skip the summary if
+    /// the blocks are too far apart.
     fn encode_summary(ctids: impl Iterator<Item = u64>, out: &mut Vec<u8>) -> Result<()> {
         let mut blocks = ctids.map(|tid| tid >> u16::BITS);
         let Some(first) = blocks.next() else {
@@ -900,7 +955,7 @@ impl DeleteSegment {
         Ok(())
     }
 
-    // The trailing tag distinguishes the summary from a legacy columnar footer.
+    /// Tag the summary so readers can tell when a segment has one.
     fn append_summary(ctids: impl Iterator<Item = u64>, out: &mut Vec<u8>) -> Result<()> {
         let start = out.len();
         Self::encode_summary(ctids, out)?;
@@ -912,6 +967,7 @@ impl DeleteSegment {
         Ok(())
     }
 
+    /// Separate the columns from the optional block summary. Older segments have only columns.
     fn split_summary(bytes: OwnedBytes) -> Result<(OwnedBytes, Option<OptionalIndex>)> {
         if !bytes.ends_with(SUMMARY_MAGIC) {
             return Ok((bytes, None));
@@ -925,6 +981,7 @@ impl DeleteSegment {
         Ok((columns, Self::open_summary(summary)?))
     }
 
+    /// Read the block bitmap and reject it if it covers too many blocks.
     fn open_summary(bytes: OwnedBytes) -> Result<Option<OptionalIndex>> {
         if bytes.is_empty() {
             return Ok(None);
@@ -938,17 +995,19 @@ impl DeleteSegment {
     }
 }
 
+/// What PostgreSQL knows about the transaction that deleted a row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Outcome {
     Committed,
     Aborted,
     InProgress,
+    /// PostgreSQL can no longer tell us the outcome, so we cannot assume the delete committed.
     Unknown,
 }
 
 impl Outcome {
-    /// Uses PostgreSQL's epoch check and truncation lock. A bare TransactionIdDidCommit
-    /// is unsafe for an arbitrary XID copied from an older directory generation.
+    /// Ask PostgreSQL for the outcome using the full transaction ID. This handles ID wraparound
+    /// and checks whether PostgreSQL still has the transaction history.
     unsafe fn lookup(xid: u64) -> Self {
         let Some(value) =
             direct_function_call_as_datum(pg_sys::pg_xact_status, &[Some(Datum::from(xid))])
@@ -967,13 +1026,13 @@ impl Outcome {
     }
 }
 
-// Like FullTransactionIdFromAllowableAt, for recent XIDs from a pinned tuple or snapshot.
+/// Recover the full ID of a recent transaction, accounting for 32-bit IDs wrapping around.
 fn full_xid(xid: TransactionId, next: u64) -> u64 {
     next.wrapping_sub((next as u32).wrapping_sub(xid.into_inner()) as u64)
 }
 
-/// The caller must already have verified this insertion or deletion committed.
-/// Keep the physical XID. pg_subtrans may already have discarded its parent.
+/// The caller must first confirm the transaction committed. Return zero if all snapshots can see
+/// it. Otherwise keep the original transaction ID since PostgreSQL may have forgotten its parent.
 pub unsafe fn committed_xid(xid: TransactionId) -> Option<u64> {
     if xid == pg_sys::InvalidTransactionId {
         return None;
@@ -987,6 +1046,7 @@ pub unsafe fn committed_xid(xid: TransactionId) -> Option<u64> {
     Some(full_xid(xid, pg_sys::ReadNextFullTransactionId().value))
 }
 
+/// The query's transaction ID bounds and the transactions active when it took its snapshot.
 #[derive(Debug)]
 struct QuerySnapshot {
     xmin: u64,
@@ -995,6 +1055,7 @@ struct QuerySnapshot {
 }
 
 impl QuerySnapshot {
+    /// Copy the snapshot data we need. Return None if the query must use heap visibility checks.
     unsafe fn capture(snapshot: Snapshot) -> Option<Self> {
         let snapshot = snapshot.as_ref()?;
         if snapshot.snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC
@@ -1023,12 +1084,13 @@ impl QuerySnapshot {
         })
     }
 
+    /// Check whether a known committed transaction was visible when this snapshot was taken.
     fn sees(&self, xid: u64) -> bool {
         xid < self.xmin || (xid < self.xmax && !self.active.contains(&xid))
     }
 }
 
-/// Owned snapshot and sorted runs. After loading, visibility makes no backend calls.
+/// Everything a query needs to check document visibility without calling PostgreSQL again.
 #[derive(Debug)]
 pub struct Visibility {
     snapshot: QuerySnapshot,
@@ -1036,7 +1098,8 @@ pub struct Visibility {
 }
 
 impl Visibility {
-    /// The caller holds cleanup admission across segment selection and this load.
+    /// Combine committed segments with pending deletes visible to this query. The caller must
+    /// hold the cleanup lock from segment selection until this finishes.
     pub unsafe fn load(index: &PgSearchRelation, snapshot: Snapshot) -> Option<Self> {
         let flags = index.rd_index.as_ref()?;
         if !(flags.indisvalid && flags.indisready && flags.indislive) {
@@ -1098,11 +1161,13 @@ impl Visibility {
         })
     }
 
+    /// Check whether there are any deletes to examine, including ones this snapshot cannot see.
     pub fn has_deletes(&self) -> bool {
         !self.runs.is_empty()
     }
 
-    /// Includes every possible deletion, even those invisible to this snapshot.
+    /// Group neighboring heap blocks that may contain deletes. Return None if we lack a summary
+    /// for any part of the range.
     pub fn delete_blocks(&self, span: Range<u32>) -> Option<Vec<Range<u32>>> {
         let runs = self
             .runs
@@ -1122,34 +1187,43 @@ impl Visibility {
         Some(ranges)
     }
 
+    /// Check whether any run contains a delete in this CTID range, regardless of the snapshot.
     pub fn may_have_deletes(&self, first: u64, last: u64) -> bool {
         self.runs
             .iter()
             .any(|run| run.range(first, last).next().is_some())
     }
 
+    /// If even the newest insert predates the snapshot's oldest active transaction, skip
+    /// individual insert checks.
     pub fn all_inserts_visible_through(&self, max_xmin: u64) -> bool {
         max_xmin < self.snapshot.xmin
     }
 
+    /// Check whether this query can see a committed insert.
     pub fn sees_insert(&self, xmin: u64) -> bool {
         self.snapshot.sees(xmin)
     }
 
+    /// Check whether this query can see a delete for this CTID.
     pub fn is_deleted(&self, ctid: u64) -> bool {
         self.runs
             .iter()
             .any(|run| run.lookup(ctid).is_some_and(|xid| self.snapshot.sees(xid)))
     }
 
+    /// A document is visible if the query sees its insert and no delete.
     pub fn is_visible(&self, ctid: u64, xmin: u64) -> bool {
         self.sees_insert(xmin) && !self.is_deleted(ctid)
     }
 
+    /// List each CTID hidden by a delete once, in order.
     pub fn deleted_ctids(&self) -> impl Iterator<Item = u64> + '_ {
         self.deleted_ctids_in_range(0, u64::MAX)
     }
 
+    /// Merge the sorted runs within this inclusive range and check the earliest delete for each
+    /// CTID against the snapshot.
     pub fn deleted_ctids_in_range(&self, first: u64, last: u64) -> impl Iterator<Item = u64> + '_ {
         let runs = self.runs.iter().map(move |run| run.range(first, last));
         let mut last_ctid = None;
