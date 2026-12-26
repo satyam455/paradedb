@@ -30,6 +30,7 @@ use crate::postgres::options::BM25IndexOptions;
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::custom_rmgr;
 use crate::postgres::storage::metadata::MetaPage;
+use crate::postgres::storage::xmax_directory::XmaxDirectory;
 use crate::postgres::utils::{ExtractedFieldAttribute, extract_field_attributes};
 use crate::schema::{MIN_QUANTIZATION_DIMENSIONS, SearchFieldConfig, SearchFieldType};
 use anyhow::Result;
@@ -135,8 +136,7 @@ pub extern "C-unwind" fn ambuild(
 
     // ensure we only allow one ParadeDB index on this relation, accounting for a REINDEX
     // and accounting for CONCURRENTLY.
-    let index_tuple = unsafe { &*index_relation.rd_index };
-    let is_reindex = !index_tuple.indisvalid;
+    let is_reindex = unsafe { pg_sys::ReindexIsProcessingIndex(index_relation.oid()) };
     let is_concurrent = unsafe { (*index_info).ii_Concurrent };
 
     if !is_reindex && !is_concurrent {
@@ -145,6 +145,9 @@ pub extern "C-unwind" fn ambuild(
 
     let mut build = build_index(heap_relation, index_relation.clone(), is_concurrent)
         .unwrap_or_else(|e| panic!("{e}"));
+    if !is_concurrent && build.scanned_rows() && XmaxDirectory::open(&index_relation).is_some() {
+        MetaPage::open(&index_relation).record_build_xid();
+    }
     let heap_tuples = build.reltuples();
 
     build.leader.enter(BuildPhase::Finalizing);

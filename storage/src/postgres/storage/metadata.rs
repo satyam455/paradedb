@@ -17,7 +17,7 @@
 #![allow(clippy::missing_safety_doc, unsafe_op_in_unsafe_fn)]
 
 use crate::api::version::{Version, parse_version_component};
-use crate::postgres::rel::PgSearchRelation;
+use crate::postgres::rel::{AmCache, PgSearchRelation};
 use crate::postgres::storage::block::{SegmentMetaEntry, block_number_is_valid};
 use crate::postgres::storage::buffer::{
     BufferManager, Page, PageMut, PinnedBuffer, init_new_buffer,
@@ -109,6 +109,9 @@ pub struct MetaPageData {
     /// Zero on legacy indexes and indexes using heap visibility only.
     legacy_mvcc_root: pg_sys::BlockNumber,
     xmax_segment_metas: pg_sys::BlockNumber,
+
+    /// Top-level transaction that built this file. Zero means no build check is needed.
+    build_xid: u64,
 }
 
 /// Contents of the standby-taint block. The primary writes this page once, when it allocates
@@ -424,6 +427,20 @@ impl MetaPage {
         let block = self.data.xmax_segment_metas;
         block_number_is_valid(block)
             .then(|| LinkedItemList::open(self.bman.buffer_access().rel(), block))
+    }
+
+    /// CREATE INDEX and REINDEX both start with a new metapage. A rolled-back
+    /// rebuild discards the new file and its transaction ID together.
+    pub fn record_build_xid(&mut self) {
+        let xid = unsafe { pg_sys::GetTopFullTransactionId().value };
+        let mut buffer = self.bman.get_buffer_mut(METAPAGE);
+        buffer.page_mut().contents_mut::<MetaPageData>().build_xid = xid;
+        self.data.build_xid = xid;
+        unsafe { (*AmCache::get(self.bman.buffer_access().rel().as_ptr())).build_xid = Some(xid) };
+    }
+
+    pub(crate) fn build_xid(&self) -> u64 {
+        self.data.build_xid
     }
 
     pub(super) fn visibility_root(&self) -> Option<pg_sys::BlockNumber> {

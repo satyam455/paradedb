@@ -4,24 +4,26 @@
 //! A query can check a segment's visibility in the index or ask PostgreSQL to
 //! check the heap. The difference is whether the segment has a `.xmin` file.
 //!
-//! We write this file once we know which inserts committed. It stores one 64-bit
+//! We write this file when insert visibility is settled. It stores one 64-bit
 //! transaction ID per document, in document order, using Tantivy's fast field
 //! compression. An older snapshot can still miss a committed insert, so the query
-//! checks the ID against its snapshot. Zero means every snapshot can see the
-//! insert. `DEAD` marks a document that no snapshot can see.
+//! checks the ID against its snapshot. Zero means every snapshot allowed to use
+//! this index can see the insert. `DEAD` marks a document that no snapshot can see.
 //!
 //! Without this file, queries check the heap. A later merge can separate committed
 //! inserts from writes that are still in progress.
 
 use crate::api::{CTID_FIELD_NAME, HashMap, HashSet};
+use crate::index::ctid_map::Replayable;
 use crate::index::mvcc::MVCCDirectory;
 use crate::postgres::heap::HeapFetchState;
 use crate::postgres::storage::block::{SegmentMetaEntryImmutable, XMIN_EXT};
 use crate::postgres::storage::buffer::BorrowedBuffer;
 use crate::postgres::storage::xmax_directory::{XmaxDirectory, committed_xid};
-use crate::postgres::utils::{item_pointer_to_u64, u64_to_item_pointer};
+use crate::postgres::utils::u64_to_item_pointer;
 use itertools::kmerge as merge_sorted;
-use pgrx::pg_sys::{self, HTSV_Result, TransactionId};
+use pgrx::pg_sys::{self, HTSV_Result};
+use std::iter::repeat_n;
 use tantivy::columnar::column_index::SerializableColumnIndex;
 use tantivy::columnar::{
     Cardinality, CodecType, Column, ColumnarReader, DynamicColumn, Version, open_column_u64,
@@ -152,138 +154,30 @@ impl Insertion {
     }
 }
 
-/// Keep the first confirmed xmin as the default for this build worker. It's often
-/// zero for the whole table. Track exceptions by CTID because Tantivy can reorder rows.
-pub struct BuildXmins {
-    common: Option<u64>,
-    last: Option<(TransactionId, u64)>,
-    exceptions: HashMap<u64, Option<u64>>,
-    limit: usize,
-}
-
-impl BuildXmins {
-    pub(super) fn new(worker_bytes: usize) -> Self {
-        // Bound the extra memory per worker, allowing for spare hash table capacity.
-        const BUDGET_DIVISOR: usize = 32;
-        const BYTES_PER_ENTRY: usize = 2 * size_of::<(u64, Option<u64>)>();
-        Self {
-            common: None,
-            last: None,
-            exceptions: HashMap::default(),
-            limit: worker_bytes / BUDGET_DIVISOR / BYTES_PER_ENTRY,
-        }
-    }
-
-    /// Only trust a live root whose insert PostgreSQL has confirmed. A HOT member
-    /// can have a different xmin from the root named by the build callback.
-    ///
-    /// # Safety
-    /// The ordinary, non-concurrent heap build scan must still pin this row's buffer.
-    pub unsafe fn capture(&mut self, scan: &pg_sys::HeapScanDescData, ctid: u64, alive: bool) {
-        if self.limit == 0 {
-            return;
-        }
-        let tuple = &scan.rs_ctup;
-        if !alive || item_pointer_to_u64(tuple.t_self) != ctid {
-            return self.record(ctid, None);
-        }
-
-        // SAFETY: the scan pins this page. Copy both fields under the same lock.
-        let (flags, xid) = unsafe {
-            let _lock = BorrowedBuffer::from_pg(scan.rs_cbuf);
-            let header = tuple.t_data;
-            (
-                u32::from((*header).t_infomask),
-                (*header).t_choice.t_heap.t_xmin,
-            )
-        };
-        let xmin = if flags & pg_sys::HEAP_XMIN_FROZEN == pg_sys::HEAP_XMIN_FROZEN {
-            Some(0)
-        } else if flags & pg_sys::HEAP_XMIN_COMMITTED == 0 {
-            None
-        } else if let Some((prev, value)) = self.last
-            && prev == xid
-        {
-            // Rows in a bulk insert often share the same transaction.
-            Some(value)
-        } else {
-            // SAFETY: the heap tuple's commit hint confirms this insert committed.
-            let value = unsafe { committed_xid(xid) };
-            self.last = value.map(|xmin| (xid, xmin));
-            value
-        };
-        self.record(ctid, xmin);
-    }
-
-    /// A missing entry means the row has the common xmin. An explicit None means
-    /// we still need the heap to tell us what happened.
-    fn record(&mut self, ctid: u64, xmin: Option<u64>) {
-        if self.limit == 0 {
-            return;
-        }
-        if let Some(xid) = xmin
-            && xid == *self.common.get_or_insert(xid)
-        {
-            return;
-        }
-        if self.exceptions.len() == self.limit {
-            // Once we miss a row, absence from the map no longer means the common xmin.
-            self.common = None;
-            self.exceptions = HashMap::default();
-            self.limit = 0;
-            return;
-        }
-        self.exceptions.insert(ctid, xmin);
-    }
-
-    /// Missing commit hints, recently deleted rows and HOT chains need a heap check.
-    fn lookup(&self, ctid: u64) -> Option<u64> {
-        self.exceptions.get(&ctid).copied().unwrap_or(self.common)
-    }
-}
-
 impl MVCCDirectory {
-    /// Write the xmin column at build time if we can resolve every row. Concurrent
-    /// builds still need validation before queries can use the index.
+    /// Ordinary builds require the snapshot to see the build transaction. Concurrent
+    /// builds validate the scan and wait for old snapshots before becoming valid.
+    /// Every snapshot allowed to use the index can therefore see these inserts.
     pub(super) fn prepare_build(
         &self,
         meta: &IndexMeta,
         previous: &IndexMeta,
-        captured: Option<&BuildXmins>,
     ) -> tantivy::Result<bool> {
         let index = self.indexrel();
-        if !index.is_create_index() || meta.segments.is_empty() {
+        if !index.is_create_index()
+            || meta.segments.is_empty()
+            || XmaxDirectory::open(index).is_none()
+        {
             return Ok(false);
         }
-        let Some(xmax) = XmaxDirectory::open(index) else {
-            return Ok(false);
-        };
         let old: HashSet<_> = previous.segments.iter().map(SegmentMeta::id).collect();
         let files = ManagedDirectory::wrap(Box::new(self.clone()))?;
-        let mut heap = None;
-        let mut lookup = |ctid| {
-            if let Some(xmin) = captured.and_then(|scan| scan.lookup(ctid)) {
-                return Some(Insertion { xmin, xmax: None });
-            }
-            let fetch = heap.get_or_insert_with(|| {
-                HeapFetchState::new(&index.heap_relation().expect("an index has a heap relation"))
-            });
-            Insertion::certify_root(fetch, ctid)
-        };
         for segment in meta.segments.iter().filter(|s| !old.contains(&s.id())) {
-            let output = SegmentXmins {
+            SegmentXmins {
                 files: &files,
                 segment,
-            };
-            // When every row has the same xmin, document order doesn't matter.
-            if let Some(xmin) = captured
-                .filter(|scan| scan.exceptions.is_empty())
-                .and_then(|scan| scan.common)
-            {
-                output.write(&vec![xmin; segment.max_doc() as usize])?;
-            } else {
-                output.write_build(&mut lookup, &xmax)?;
             }
+            .write(repeat_n(0, segment.max_doc() as usize))?;
         }
         Ok(unsafe { !(*index.rd_index).indisready })
     }
@@ -296,30 +190,6 @@ struct SegmentXmins<'a> {
 }
 
 impl SegmentXmins<'_> {
-    /// One unresolved insert keeps the whole segment on heap visibility checks.
-    fn write_build(
-        &self,
-        mut lookup: impl FnMut(u64) -> Option<Insertion>,
-        xmax: &XmaxDirectory<'_>,
-    ) -> tantivy::Result<()> {
-        let mut xmins = Vec::with_capacity(self.segment.max_doc() as usize);
-        let mut retired = Vec::new();
-        for (doc, ctid) in self.ctids()?.values.iter().enumerate() {
-            if doc.is_multiple_of(CANCEL_INTERVAL as usize) && self.files.wants_cancel() {
-                return Err(TantivyError::Cancelled);
-            }
-            let Some(insertion) = lookup(ctid) else {
-                return Ok(());
-            };
-            xmins.push(insertion.xmin);
-            if let Some(xid) = insertion.xmax {
-                retired.push((ctid, xid));
-            }
-        }
-        xmax.retire_committed(&retired);
-        self.write(&xmins)
-    }
-
     /// A merge can change document IDs. Match the new documents to their inserts by CTID.
     fn write_merged(&self, columns: Vec<Insertions>, sorted: bool) -> tantivy::Result<()> {
         let mut xmins = Vec::with_capacity(self.segment.max_doc() as usize);
@@ -336,7 +206,7 @@ impl SegmentXmins<'_> {
             let known: HashMap<_, _> = columns.into_iter().flatten().collect();
             xmins.extend(output.values.iter().map(|ctid| known[&ctid]));
         }
-        self.write(&xmins)
+        self.write(xmins.iter().copied())
     }
 
     /// Reuse the existing xmin column. Skip deleted documents because a new row
@@ -379,14 +249,14 @@ impl SegmentXmins<'_> {
         )))
     }
 
-    fn write(&self, xmins: &[u64]) -> tantivy::Result<()> {
+    fn write(&self, xmins: impl ExactSizeIterator<Item = u64> + Clone) -> tantivy::Result<()> {
         assert_eq!(self.segment.max_doc() as usize, xmins.len());
         let mut output = self
             .files
             .open_write(&self.segment.relative_path(component()))?;
         serialize_column_mappable_to_u64(
             SerializableColumnIndex::Full,
-            &xmins,
+            &Replayable(xmins),
             &[CodecType::Bitpacked, CodecType::BlockwiseLinearV2],
             &mut output,
             COLUMN_VERSION,
@@ -575,38 +445,6 @@ impl XminMerge {
         self.columns.push(Box::new(certified.into_iter()));
         self.index_checked.add(segment, Some(committed))?;
         self.heap_checked.add(segment, Some(unresolved))
-    }
-}
-
-#[cfg(test)]
-mod build_tests {
-    use super::BuildXmins;
-
-    #[test]
-    fn build_preserves_exceptions_when_tantivy_reorders_documents() {
-        let mut scan = BuildXmins::new(usize::MAX);
-        scan.record(1, None);
-        scan.record(2, Some(0));
-        scan.record(3, Some(42));
-        scan.record(4, Some(0));
-        assert_eq!(scan.exceptions.len(), 2);
-        assert_eq!(
-            [3, 1, 4, 2].map(|ctid| scan.lookup(ctid)),
-            [Some(42), None, Some(0), Some(0)]
-        );
-    }
-
-    #[test]
-    fn overflow_requires_heap_checks_for_the_rest_of_the_build() {
-        let mut scan = BuildXmins {
-            limit: 1,
-            ..BuildXmins::new(0)
-        };
-        scan.record(1, Some(42));
-        scan.record(2, Some(43));
-        scan.record(3, None);
-        scan.record(4, Some(42));
-        assert!((1..=4).all(|ctid| scan.lookup(ctid).is_none()));
     }
 }
 

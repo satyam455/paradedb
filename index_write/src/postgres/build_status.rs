@@ -446,6 +446,10 @@ pub(super) struct IndexBuild {
 }
 
 impl IndexBuild {
+    pub fn scanned_rows(&self) -> bool {
+        self.leader.scanned != 0 || self.workers.iter().any(|w| w.scanned != 0)
+    }
+
     /// Heap tuples the participants' scans counted.
     pub fn reltuples(&self) -> f64 {
         self.leader.reltuples + self.workers.iter().map(|w| w.reltuples).sum::<f64>()

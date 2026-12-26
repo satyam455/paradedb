@@ -33,7 +33,6 @@ use crate::postgres::build_partitioning::{
     BuildPartitioning, PartitionRouter, plan_partition_boundaries,
 };
 use crate::postgres::build_status::{BuildStatus, IndexBuild, ParticipantReport, Partition};
-use crate::postgres::catalog::OidExt;
 use crate::postgres::composite::CompositeSlotValues;
 use crate::postgres::heap::{ExpressionState, HeapDocFetcher, HeapFetchState, PrefetchWindow};
 use crate::postgres::locks::Spinlock;
@@ -467,27 +466,6 @@ impl<'a> BuildWorker<'a> {
                     BuildPhase::Indexing
                 });
             let scan = Instant::now();
-            let mut scan_desc = self.table_scan_desc.map_or(null_mut(), NonNull::as_ptr);
-            // Partitioned builds hand rows to other workers. Concurrent builds can change
-            // while we scan. Both still check the heap when the final segment is ready.
-            if !self.config.concurrent()
-                && build_state.partitioning.is_none()
-                && XmaxDirectory::open(&self.indexrel).is_some()
-                && (*self.heaprel.rd_rel).relam.is_paradedb_heap()
-            {
-                if scan_desc.is_null() {
-                    // Start the same serial scan the heap AM would open. It ends the scan.
-                    scan_desc = pg_sys::table_beginscan_strat(
-                        self.heaprel.as_ptr(),
-                        &raw mut pg_sys::SnapshotAnyData,
-                        0,
-                        null_mut(),
-                        true,
-                        true,
-                    );
-                }
-                build_state.heap_scan = NonNull::new(scan_desc.cast());
-            }
             let reltuples = pg_sys::table_index_build_scan(
                 self.heaprel.as_ptr(),
                 self.indexrel.as_ptr(),
@@ -496,16 +474,14 @@ impl<'a> BuildWorker<'a> {
                 true,
                 Some(build_callback),
                 addr_of_mut!(build_state).cast(),
-                scan_desc,
+                self.table_scan_desc.map_or(null_mut(), NonNull::as_ptr),
             );
 
             pgrx::debug1!(
                 "build_worker {worker_number}: scanned {reltuples} tuples in {:.3}s",
                 scan.elapsed().as_secs_f64()
             );
-            build_state.heap_scan = None;
             if build_state.partitioning.is_none() {
-                // The scan indexed every row it delivered.
                 let indexed = build_state.status.indexed();
                 build_state.status.add_scanned(indexed);
             }
@@ -800,8 +776,7 @@ impl PartitionSpill {
 
 /// Internal state used by each parallel build worker
 struct WorkerBuildState<'a> {
-    // Valid only inside the heap's build callback.
-    heap_scan: Option<NonNull<pg_sys::HeapScanDescData>>,
+    live_only: bool,
     writer: Option<SerialIndexWriter>,
     categorized_fields: Vec<(SearchField, CategorizedFieldData)>,
     rule_check: Option<RuleCheck>,
@@ -916,7 +891,7 @@ impl<'a> WorkerBuildState<'a> {
             .transpose()?;
 
         Ok(Self {
-            heap_scan: None,
+            live_only: XmaxDirectory::open(indexrel).is_some(),
             writer: Some(writer),
             categorized_fields,
             rule_check,
@@ -1389,6 +1364,11 @@ unsafe extern "C-unwind" fn build_callback(
     check_for_interrupts();
 
     let build_state = &mut *state.cast::<WorkerBuildState>();
+    if build_state.live_only && !tuple_is_alive {
+        // Even a build that skips every row needs a snapshot check.
+        build_state.status.add_scanned(1);
+        return;
+    }
     let ctid_u64 = crate::postgres::utils::item_pointer_to_u64(*ctid);
 
     // Partitioned build, phase 1: rows are not indexed during the scan. Route the row to its
@@ -1439,12 +1419,6 @@ unsafe extern "C-unwind" fn build_callback(
             .writer
             .as_mut()
             .expect("build_callback: writer should be set");
-        if let Some(scan) = build_state.heap_scan {
-            // SAFETY: the heap scan pins the current tuple for this callback.
-            writer
-                .build_xmins()
-                .capture(scan.as_ref(), ctid_u64, tuple_is_alive);
-        }
         writer
             .insert(doc, ctid_u64, || {
                 build_state.status.enter(BuildPhase::Committing)

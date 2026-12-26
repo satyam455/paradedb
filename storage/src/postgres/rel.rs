@@ -37,7 +37,7 @@ use std::error::Error;
 use std::fmt::{Debug, Display, Formatter};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
-use std::ptr::NonNull;
+use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use tantivy::TantivyError;
@@ -80,6 +80,7 @@ pub enum Returnable {
 #[repr(C)]
 pub struct AmCache {
     pub promotion: PromotionState,
+    pub(crate) build_xid: Option<u64>,
     pub returnable: Returnable,
 }
 
@@ -345,6 +346,40 @@ impl PgSearchRelation {
     /// complete, usable index.
     pub fn is_usable(&self) -> bool {
         self.is_valid() && self.is_ready() && self.is_live()
+    }
+
+    /// # Safety
+    /// The snapshot must be null or a live PostgreSQL snapshot for this scan.
+    pub unsafe fn snapshot_precedes_build(&self, snapshot: pg_sys::Snapshot) -> bool {
+        let xid = match (*AmCache::get(self.as_ptr())).build_xid {
+            Some(xid) => xid,
+            None => {
+                let xid = MetaPage::open(self).build_xid();
+                (*AmCache::get(self.as_ptr())).build_xid = Some(xid);
+                xid
+            }
+        };
+        if xid == 0 {
+            return false;
+        }
+        // A build can include rows missing from its own repeatable-read snapshot.
+        if xid == pg_sys::GetTopFullTransactionIdIfAny().value {
+            return true;
+        }
+        if snapshot.is_null() || (*snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC {
+            return true;
+        }
+        // Use the global horizon only to freeze the full ID in the relcache.
+        // PostgreSQL accepts a heap or NULL here, never an index.
+        if pg_sys::GlobalVisCheckRemovableFullXid(
+            null_mut(),
+            pg_sys::FullTransactionId { value: xid },
+        ) {
+            (*AmCache::get(self.as_ptr())).build_xid = Some(0);
+            return false;
+        }
+        // Only the committed file survives, so we need no transaction status lookup.
+        pg_sys::XidInMVCCSnapshot((xid as u32).into(), snapshot)
     }
 
     /// Returns true when Postgres is actively validating this index during

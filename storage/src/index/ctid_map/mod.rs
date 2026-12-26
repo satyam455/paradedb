@@ -44,7 +44,7 @@ pub use reader::{BlockToDocIdMap, block_bounds};
 /// v2 layout. Its column index covers heap blocks, so the index length always fits `u32`.
 pub const COLUMN_VERSION: Version = Version::V2;
 
-struct Replayable<I>(I);
+pub(super) struct Replayable<I>(pub(super) I);
 
 impl<T, I> Iterable<T> for Replayable<I>
 where
