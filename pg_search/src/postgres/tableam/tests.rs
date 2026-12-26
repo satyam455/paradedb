@@ -112,7 +112,20 @@ unsafe fn validation_complete(_index: Relation, _snapshot: Snapshot) {
 #[pgrx::pg_schema]
 mod tests {
     use super::DISCOVERIES;
-    use pgrx::{Spi, pg_test};
+    use crate::postgres::catalog::OidExt;
+    use pgrx::{Spi, pg_sys, pg_test};
+
+    #[pg_test]
+    fn heap_access_method_oid() {
+        let oid = Spi::get_one::<pg_sys::Oid>(
+            "SELECT oid FROM pg_am WHERE amhandler = 'pdb.paradedb_heap_handler'::regproc",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(oid.is_paradedb_heap());
+        assert!(!pg_sys::HEAP_TABLE_AM_OID.is_paradedb_heap());
+        assert!(!pg_sys::InvalidOid.is_paradedb_heap());
+    }
 
     #[pg_test]
     fn heap_skips_untracked_writes() {

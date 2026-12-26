@@ -20,6 +20,8 @@ use pgrx::{FromDatum, IntoDatum, direct_function_call, pg_sys};
 use std::ffi::CStr;
 use std::sync::OnceLock;
 
+pub const PARADEDB_HEAP: &CStr = c"paradedb_heap";
+
 /// The index access method of this extension and its backwards-compatible alias.
 const PARADEDB_ACCESS_METHODS: [&CStr; 2] = [c"paradedb", c"bm25"];
 
@@ -31,6 +33,7 @@ pub fn is_paradedb_am_name(name: &CStr) -> bool {
 
 pub trait OidExt {
     fn is_paradedb_am(&self) -> bool;
+    fn is_paradedb_heap(&self) -> bool;
 }
 
 impl OidExt for pg_sys::Oid {
@@ -47,6 +50,11 @@ impl OidExt for pg_sys::Oid {
                 })
                 .unwrap_or(false)
         }
+    }
+
+    fn is_paradedb_heap(&self) -> bool {
+        *self != pg_sys::InvalidOid
+            && *self == unsafe { pg_sys::get_table_am_oid(PARADEDB_HEAP.as_ptr(), true) }
     }
 }
 
