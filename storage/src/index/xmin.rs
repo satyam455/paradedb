@@ -21,65 +21,28 @@ use crate::postgres::storage::block::{SegmentMetaEntryImmutable, XMIN_EXT};
 use crate::postgres::storage::buffer::BorrowedBuffer;
 use crate::postgres::storage::xmax_directory::{XmaxDirectory, committed_xid};
 use crate::postgres::utils::u64_to_item_pointer;
-use itertools::kmerge as merge_sorted;
+pub use fleet::engine::filter::{DEAD, XminReader};
+use fleet::merge_sorted;
 use pgrx::pg_sys::{self, HTSV_Result};
 use std::iter::repeat_n;
 use tantivy::columnar::column_index::SerializableColumnIndex;
 use tantivy::columnar::{
-    Cardinality, CodecType, Column, ColumnarReader, DynamicColumn, Version, open_column_u64,
+    Cardinality, CodecType, Column, ColumnarReader, DynamicColumn, Version,
     serialize_column_mappable_to_u64,
 };
-use tantivy::directory::error::OpenReadError;
-use tantivy::directory::{FileSlice, ManagedDirectory, OwnedBytes, TerminatingWrite};
+use tantivy::directory::{ManagedDirectory, OwnedBytes, TerminatingWrite};
 use tantivy::fastfield::{AliveBitSet, write_alive_bitset};
 use tantivy::index::{SegmentComponent, SegmentId, SegmentReader};
 use tantivy::indexer::merger::IndexMerger;
 use tantivy::{
-    BitSet, Directory, DocId, Index, IndexMeta, MergePhase, Order, Segment, SegmentMeta,
-    TantivyError,
+    BitSet, Directory, Index, IndexMeta, MergePhase, Order, Segment, SegmentMeta, TantivyError,
 };
 
 const COLUMN_VERSION: Version = Version::V2;
 const CANCEL_INTERVAL: u32 = 8192;
-pub const DEAD: u64 = u64::MAX;
 
 fn component() -> SegmentComponent {
     SegmentComponent::Custom(XMIN_EXT.to_string())
-}
-
-/// Reads insertion IDs by Tantivy document ID.
-#[derive(Clone, Debug)]
-pub struct XminReader(Column<u64>);
-
-impl XminReader {
-    /// A missing file means the segment still needs heap checks.
-    pub fn open(segment: &SegmentReader) -> anyhow::Result<Option<Self>> {
-        let file = match segment.open_read(component()) {
-            Ok(file) => file,
-            Err(OpenReadError::FileDoesNotExist(_)) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        Ok(Some(Self::read(file, segment.max_doc())?))
-    }
-
-    fn read(file: FileSlice, max_doc: u32) -> tantivy::Result<Self> {
-        let column = open_column_u64(file, COLUMN_VERSION)?;
-        if column.get_cardinality() != Cardinality::Full || column.num_docs() != max_doc {
-            return Err(TantivyError::SystemError(
-                "invalid insertion visibility column".into(),
-            ));
-        }
-        Ok(Self(column))
-    }
-
-    pub fn get(&self, doc: DocId) -> u64 {
-        self.0.values.get_val(doc)
-    }
-
-    /// If the largest ID is old enough, a query can skip all insert checks for this segment.
-    pub fn max_xmin(&self) -> u64 {
-        self.0.max_value()
-    }
 }
 
 /// The lifetime of one indexed row, even if HOT updates gave it several heap tuples.

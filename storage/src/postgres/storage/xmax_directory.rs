@@ -29,9 +29,12 @@ use crate::postgres::storage::block::{
 };
 use crate::postgres::storage::metadata::{CleanupAdmission, METAPAGE, MetaPage};
 use crate::postgres::utils::u64_to_item_pointer;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable, pod_read_unaligned};
-use itertools::kmerge as merge_sorted;
+use fleet::{
+    Committed, DeleteRun, DeleteSegment, MAX_SEGMENT_BYTES, Run, SEGMENT_ROWS,
+    Snapshot as QuerySnapshot, Visibility as SharedVisibility,
+};
 use pgrx::pg_sys::{
     self, BlockNumber, CommandId, Datum, FullTransactionId, Snapshot, TransactionId,
 };
@@ -41,19 +44,9 @@ use pgrx::{
 use std::cell::{OnceCell, RefCell};
 use std::io::Write;
 use std::num::NonZeroUsize;
-use std::ops::Range;
 use std::sync::Arc;
 use std::{iter, ptr, slice};
-use tantivy::columnar::column_index::{
-    OptionalIndex, open_optional_index, serialize_optional_index,
-};
-use tantivy::columnar::column_values::VecColumn;
-use tantivy::columnar::{
-    Cardinality, CodecType, Column, ColumnIndex, ColumnarReader, DynamicColumn,
-};
-#[cfg(test)]
-use tantivy::columnar::{ColumnType, ColumnarWriter};
-use tantivy::directory::{FileSlice, OwnedBytes, RamDirectory, TerminatingWrite};
+use tantivy::directory::{OwnedBytes, RamDirectory, TerminatingWrite};
 use tantivy::fastfield::{AliveBitSet, write_alive_bitset};
 use tantivy::index::{SegmentComponent, SegmentId, SegmentMeta};
 use tantivy::indexer::merger::IndexMerger;
@@ -115,16 +108,7 @@ impl MutableXmaxEntry {
     }
 }
 
-/// We keep the deleting transaction ID because older snapshots may still see the row.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Pod, Zeroable)]
-#[repr(C)]
-struct Committed {
-    ctid: u64,
-    snapshot_xid: u64,
-}
-
-/// Each search index keeps its own record of which rows were deleted and when. Looking up a row
-/// by its CTID lets us apply deletes without rewriting search segments.
+/// Each index that checks visibility independently keeps its own deletion history.
 pub struct XmaxDirectory<'a> {
     index: &'a PgSearchRelation,
     root: BlockNumber,
@@ -826,303 +810,6 @@ impl XmaxIndex {
     }
 }
 
-// Keep pending batches small. Bound the document remapping table for sorted merges separately.
-const BATCH_BYTES: usize = 256 * 1024;
-const SEGMENT_ROWS: usize = BATCH_BYTES / size_of::<Committed>();
-const MERGE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SEGMENT_BYTES: usize = MERGE_BYTES * 2;
-
-// One uncompressed key per 32 CTIDs limits point lookups to five compressed probes.
-const SAMPLE_STRIDE: usize = 32;
-const READER_BYTES: usize = 1024;
-
-type Run = Arc<DeleteRun>;
-/// One segment of compressed CTIDs and deleting transaction IDs. Samples speed up lookups, and an
-/// optional summary lists the heap blocks that contain deletes.
-#[derive(Debug)]
-struct DeleteSegment {
-    blocks: Option<OptionalIndex>,
-    samples: Box<[u64]>,
-    last: u64,
-    ctids: Column<u64>,
-    xmax: Column<u64>,
-}
-
-impl DeleteSegment {
-    const MAX_ROWS: usize = MERGE_BYTES / size_of::<Committed>();
-    const CTID: &str = "ctid";
-    const XMAX: &str = "xmax";
-    // Worker threads share readers. BlockwiseLinearV2 has a thread-locality requirement.
-    const CODECS: &[CodecType] = &[CodecType::Bitpacked, CodecType::Linear];
-
-    /// Write a segment to bytes so tests can read it back.
-    #[cfg(test)]
-    fn write(
-        rows: impl ExactSizeIterator<Item = Committed> + Clone,
-        output: &mut Vec<u8>,
-    ) -> Result<()> {
-        let count = rows.len();
-        ensure!(
-            (1..=SEGMENT_ROWS).contains(&count),
-            "invalid delete batch size"
-        );
-        let mut writer = ColumnarWriter::default();
-        writer.record_column_type(Self::CTID, ColumnType::U64, false);
-        writer.record_column_type(Self::XMAX, ColumnType::U64, false);
-        for (doc, row) in rows.clone().enumerate() {
-            writer.record_numerical(doc as u32, Self::CTID, row.ctid);
-            writer.record_numerical(doc as u32, Self::XMAX, row.snapshot_xid);
-        }
-        writer.serialize(count as u32, None, Self::CODECS, &mut *output)?;
-        Self::append_summary(rows.map(|row| row.ctid), output)
-    }
-
-    /// Read the segment and check that each row has one CTID and one deleting transaction ID.
-    fn open(bytes: OwnedBytes) -> Result<Self> {
-        ensure!(bytes.len() <= MAX_SEGMENT_BYTES, "oversized delete segment");
-        let (columns, blocks) = Self::split_summary(bytes)?;
-        let reader = ColumnarReader::open(FileSlice::new(Arc::new(columns)))?;
-        ensure!(
-            (1..=Self::MAX_ROWS as u32).contains(&reader.num_docs()),
-            "invalid delete segment size"
-        );
-        let column = |name: &str| -> Result<Column<u64>> {
-            if let [handle] = reader.read_columns(name)?.as_slice()
-                && let [cardinality, codec, ..] = handle.file_slice().read_bytes()?.as_slice()
-                && *cardinality == Cardinality::Full as u8
-                && Self::CODECS.iter().any(|c| c.to_code() == *codec)
-                && let DynamicColumn::U64(col) = handle.open()?
-                && col.get_cardinality() == Cardinality::Full
-                && col.num_docs() == reader.num_docs()
-            {
-                return Ok(col);
-            }
-            bail!("invalid delete segment column {name}")
-        };
-        Ok(Self::new(column(Self::CTID)?, column(Self::XMAX)?, blocks))
-    }
-
-    /// Sample evenly spaced CTIDs so a lookup only needs to search a small part of the column.
-    fn new(ctids: Column<u64>, xmax: Column<u64>, blocks: Option<OptionalIndex>) -> Self {
-        Self {
-            blocks,
-            samples: (0..ctids.num_docs())
-                .step_by(SAMPLE_STRIDE)
-                .map(|doc| ctids.values.get_val(doc))
-                .collect(),
-            last: ctids.values.get_val(ctids.num_docs() - 1),
-            ctids,
-            xmax,
-        }
-    }
-
-    /// Find the first row at or after this CTID, or return the row count if there is none.
-    fn lower_bound(&self, ctid: u64) -> u32 {
-        let end = self.samples.partition_point(|&v| v < ctid) * SAMPLE_STRIDE;
-        let mut lo = end.saturating_sub(SAMPLE_STRIDE) as u32;
-        let mut hi = (end as u32).min(self.ctids.num_docs());
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.ctids.values.get_val(mid) < ctid {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    }
-
-    /// Read the CTID and deleting transaction ID at the same position in both columns.
-    fn row(&self, doc: u32) -> Committed {
-        Committed {
-            ctid: self.ctids.values.get_val(doc),
-            snapshot_xid: self.xmax.values.get_val(doc),
-        }
-    }
-
-    /// Read all deletes in CTID order.
-    fn into_rows(self) -> impl Iterator<Item = Committed> {
-        (0..self.ctids.num_docs()).map(move |doc| self.row(doc))
-    }
-}
-
-/// A list of deletes sorted by CTID, split across one or more segments.
-#[derive(Debug, Default)]
-struct DeleteRun {
-    segments: Vec<DeleteSegment>,
-}
-
-impl From<&[Committed]> for DeleteRun {
-    /// Use the same lookup format for sorted pending deletes as for committed deletes.
-    fn from(rows: &[Committed]) -> Self {
-        let column = |values: Vec<u64>| Column {
-            index: ColumnIndex::Full,
-            values: Arc::new(VecColumn::from(values)),
-        };
-        let segments: Vec<_> = rows
-            .chunks(SEGMENT_ROWS)
-            .map(|batch| {
-                let (ctids, xmax) = batch.iter().map(|r| (r.ctid, r.snapshot_xid)).unzip();
-                let mut bytes = Vec::new();
-                DeleteSegment::encode_summary(batch.iter().map(|r| r.ctid), &mut bytes)
-                    .expect("encoding pending block summary");
-                let blocks = DeleteSegment::open_summary(OwnedBytes::new(bytes))
-                    .expect("opening pending block summary");
-                DeleteSegment::new(column(ctids), column(xmax), blocks)
-            })
-            .collect();
-        Self::from(segments)
-    }
-}
-
-impl DeleteRun {
-    fn is_empty(&self) -> bool {
-        self.segments.is_empty()
-    }
-
-    /// Include the samples and per-segment reader costs in the cache estimate.
-    fn cache_bytes(rows: usize, encoded: usize) -> usize {
-        encoded
-            + rows.div_ceil(SAMPLE_STRIDE) * size_of::<u64>()
-            + rows.div_ceil(SEGMENT_ROWS)
-                * (size_of::<DeleteSegment>() + READER_BYTES + METADATA_BYTES)
-    }
-
-    /// Skip segments that end before this CTID.
-    fn segments_from(&self, ctid: u64) -> &[DeleteSegment] {
-        let start = self.segments.partition_point(|s| s.last < ctid);
-        &self.segments[start..]
-    }
-
-    /// List affected blocks in this range, or return None if a summary is missing.
-    fn blocks(&self, span: Range<u32>) -> Option<impl Iterator<Item = u32> + '_> {
-        let segments = self.segments_from(u64::from(span.start) << u16::BITS);
-        let end = segments.partition_point(|s| s.samples[0] >> u16::BITS < u64::from(span.end));
-        let segments = &segments[..end];
-        if segments.iter().any(|s| s.blocks.is_none()) {
-            return None;
-        }
-        Some(
-            segments
-                .iter()
-                .flat_map(|s| {
-                    let first = (s.samples[0] >> u16::BITS) as u32;
-                    s.blocks
-                        .iter()
-                        .flat_map(|index| index.iter_non_null_docs())
-                        .map(move |offset| first + offset)
-                })
-                .skip_while(move |&block| block < span.start)
-                .take_while(move |&block| block < span.end),
-        )
-    }
-
-    /// Find the deleting transaction for a CTID. The caller checks whether the query can see it.
-    fn lookup(&self, ctid: u64) -> Option<u64> {
-        let segment = self.segments_from(ctid).first()?;
-        if ctid < segment.samples[0] {
-            return None;
-        }
-        let doc = segment.lower_bound(ctid);
-        (segment.ctids.values.get_val(doc) == ctid).then(|| segment.xmax.values.get_val(doc))
-    }
-
-    /// Read deletes between two CTIDs, including both ends.
-    fn range(&self, first: u64, last: u64) -> impl Iterator<Item = Committed> + '_ {
-        self.segments_from(first)
-            .iter()
-            .take_while(move |s| s.samples[0] <= last)
-            .flat_map(move |s| {
-                let start = if first <= s.samples[0] {
-                    0
-                } else {
-                    s.lower_bound(first)
-                };
-                (start..s.ctids.num_docs()).map(|doc| s.row(doc))
-            })
-            .take_while(move |row| row.ctid <= last)
-    }
-}
-
-impl From<Vec<DeleteSegment>> for DeleteRun {
-    /// Group segments that are already in CTID order into one run.
-    fn from(segments: Vec<DeleteSegment>) -> Self {
-        Self { segments }
-    }
-}
-
-// OptionalIndex expands a small metadata entry per 2^16 logical rows on open.
-const GROUP_ROWS: u32 = 1 << u16::BITS;
-const MAX_GROUPS: u32 = 64;
-const METADATA_BYTES: usize = MAX_GROUPS as usize * size_of::<[u32; 4]>();
-const SUMMARY_MAGIC: &[u8; 4] = b"XBL1";
-
-impl DeleteSegment {
-    /// Store each affected heap block once as an offset from the first block. Skip the summary if
-    /// the blocks are too far apart.
-    fn encode_summary(ctids: impl Iterator<Item = u64>, out: &mut Vec<u8>) -> Result<()> {
-        let mut blocks = ctids.map(|tid| tid >> u16::BITS);
-        let Some(first) = blocks.next() else {
-            return Ok(());
-        };
-        let mut offsets = vec![0];
-        for block in blocks {
-            let Some(offset) = block.checked_sub(first) else {
-                return Ok(());
-            };
-            if offset >= u64::from(MAX_GROUPS * GROUP_ROWS) {
-                return Ok(());
-            }
-            let offset = offset as u32;
-            if offsets.last() != Some(&offset) {
-                offsets.push(offset);
-            }
-        }
-        serialize_optional_index(&offsets.as_slice(), offsets.last().unwrap() + 1, out)?;
-        Ok(())
-    }
-
-    /// Tag the summary so readers can tell when a segment has one.
-    fn append_summary(ctids: impl Iterator<Item = u64>, out: &mut Vec<u8>) -> Result<()> {
-        let start = out.len();
-        Self::encode_summary(ctids, out)?;
-        let len = u32::try_from(out.len() - start)?;
-        if len != 0 {
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(SUMMARY_MAGIC);
-        }
-        Ok(())
-    }
-
-    /// Separate the columns from the optional block summary. Older segments have only columns.
-    fn split_summary(bytes: OwnedBytes) -> Result<(OwnedBytes, Option<OptionalIndex>)> {
-        if !bytes.ends_with(SUMMARY_MAGIC) {
-            return Ok((bytes, None));
-        }
-        const TRAILER: usize = size_of::<u32>() + SUMMARY_MAGIC.len();
-        ensure!(bytes.len() >= TRAILER, "missing block summary length");
-        let (body, mut trailer) = bytes.rsplit(TRAILER);
-        let len = trailer.read_u32() as usize;
-        ensure!(len > 0 && len < body.len(), "invalid block summary length");
-        let (columns, summary) = body.rsplit(len);
-        Ok((columns, Self::open_summary(summary)?))
-    }
-
-    /// Read the block bitmap and reject it if it covers too many blocks.
-    fn open_summary(bytes: OwnedBytes) -> Result<Option<OptionalIndex>> {
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let index = open_optional_index(FileSlice::new(Arc::new(bytes)))?;
-        ensure!(
-            index.num_docs() <= MAX_GROUPS * GROUP_ROWS,
-            "oversized block summary"
-        );
-        Ok(Some(index))
-    }
-}
-
-/// What PostgreSQL knows about the transaction that deleted a row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Outcome {
     Committed,
@@ -1173,17 +860,8 @@ pub unsafe fn committed_xid(xid: TransactionId) -> Option<u64> {
     Some(full_xid(xid, pg_sys::ReadNextFullTransactionId().value))
 }
 
-/// The query's transaction ID bounds and the transactions active when it took its snapshot.
-#[derive(Debug)]
-struct QuerySnapshot {
-    xmin: u64,
-    xmax: u64,
-    active: HashSet<u64>,
-}
-
-impl QuerySnapshot {
-    /// Copy the snapshot data we need. Return None if the query must use heap visibility checks.
-    unsafe fn capture(snapshot: Snapshot) -> Option<Self> {
+impl XmaxDirectory<'_> {
+    unsafe fn capture(snapshot: Snapshot) -> Option<QuerySnapshot> {
         let snapshot = snapshot.as_ref()?;
         if snapshot.snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC
             || snapshot.takenDuringRecovery
@@ -1204,30 +882,18 @@ impl QuerySnapshot {
                 active.extend(entries.iter().map(|&xid| full_xid(xid, next)));
             }
         }
-        Some(Self {
+        Some(QuerySnapshot {
             xmin: full_xid(snapshot.xmin, next),
             xmax: full_xid(snapshot.xmax, next),
             active,
         })
     }
 
-    /// Check whether a known committed transaction was visible when this snapshot was taken.
-    fn sees(&self, xid: u64) -> bool {
-        xid < self.xmin || (xid < self.xmax && !self.active.contains(&xid))
-    }
-}
-
-/// Everything a query needs to check document visibility without calling PostgreSQL again.
-#[derive(Debug)]
-pub struct Visibility {
-    snapshot: QuerySnapshot,
-    runs: Vec<Run>,
-}
-
-impl Visibility {
-    /// Combine committed segments with pending deletes visible to this query. The caller must
-    /// hold the cleanup lock from segment selection until this finishes.
-    pub unsafe fn load(index: &PgSearchRelation, snapshot: Snapshot) -> Option<Self> {
+    /// The caller holds cleanup admission across segment selection and this load.
+    pub unsafe fn load_visibility(
+        index: &PgSearchRelation,
+        snapshot: Snapshot,
+    ) -> Option<Arc<SharedVisibility>> {
         let flags = index.rd_index.as_ref()?;
         if !(flags.indisvalid && flags.indisready && flags.indislive) {
             return None;
@@ -1235,187 +901,19 @@ impl Visibility {
         if index.snapshot_precedes_build(snapshot) {
             index.report_snapshot_too_old();
         }
-        let query = QuerySnapshot::capture(snapshot)?;
+        let query = Self::capture(snapshot)?;
         let directory = XmaxDirectory::open(index)?.reader();
         let runs =
             directory.cached_runs(|slots| directory.resolve_pending(&query, snapshot, slots))?;
-        Some(Self {
+        Some(Arc::new(SharedVisibility {
             snapshot: query,
             runs,
-        })
-    }
-
-    /// Check whether there are any deletes to examine, including ones this snapshot cannot see.
-    pub fn has_deletes(&self) -> bool {
-        !self.runs.is_empty()
-    }
-
-    /// Group neighboring heap blocks that may contain deletes. Return None if we lack a summary
-    /// for any part of the range.
-    pub fn delete_blocks(&self, span: Range<u32>) -> Option<Vec<Range<u32>>> {
-        let runs = self
-            .runs
-            .iter()
-            .map(|run| run.blocks(span.clone()))
-            .collect::<Option<Vec<_>>>()?;
-        let mut ranges: Vec<Range<u32>> = Vec::new();
-        for block in merge_sorted(runs) {
-            if let Some(last) = ranges.last_mut()
-                && block <= last.end
-            {
-                last.end = block + 1;
-            } else {
-                ranges.push(block..block + 1);
-            }
-        }
-        Some(ranges)
-    }
-
-    /// Check whether any run contains a delete in this CTID range, regardless of the snapshot.
-    pub fn may_have_deletes(&self, first: u64, last: u64) -> bool {
-        self.runs
-            .iter()
-            .any(|run| run.range(first, last).next().is_some())
-    }
-
-    /// If even the newest insert predates the snapshot's oldest active transaction, skip
-    /// individual insert checks.
-    pub fn all_inserts_visible_through(&self, max_xmin: u64) -> bool {
-        max_xmin < self.snapshot.xmin
-    }
-
-    /// Check whether this query can see a committed insert.
-    pub fn sees_insert(&self, xmin: u64) -> bool {
-        self.snapshot.sees(xmin)
-    }
-
-    /// Check whether this query can see a delete for this CTID.
-    pub fn is_deleted(&self, ctid: u64) -> bool {
-        self.runs
-            .iter()
-            .any(|run| run.lookup(ctid).is_some_and(|xid| self.snapshot.sees(xid)))
-    }
-
-    /// A document is visible if the query sees its insert and no delete.
-    pub fn is_visible(&self, ctid: u64, xmin: u64) -> bool {
-        self.sees_insert(xmin) && !self.is_deleted(ctid)
-    }
-
-    /// List each CTID hidden by a delete once, in order.
-    pub fn deleted_ctids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.deleted_ctids_in_range(0, u64::MAX)
-    }
-
-    /// Merge the sorted runs within this inclusive range and check the earliest delete for each
-    /// CTID against the snapshot.
-    pub fn deleted_ctids_in_range(&self, first: u64, last: u64) -> impl Iterator<Item = u64> + '_ {
-        let runs = self.runs.iter().map(move |run| run.range(first, last));
-        let mut last_ctid = None;
-        merge_sorted(runs)
-            .filter(move |entry| last_ctid.replace(entry.ctid) != Some(entry.ctid))
-            .filter(|entry| self.snapshot.sees(entry.snapshot_xid))
-            .map(|entry| entry.ctid)
-    }
-}
-
-#[cfg(test)]
-mod column_tests {
-    use super::*;
-    use std::mem::size_of_val;
-
-    #[test]
-    fn block_summary_round_trips_sparse_and_dense_blocks() -> Result<()> {
-        let first = u32::MAX - 2 * (1 << u16::BITS);
-        let last = first + (1 << u16::BITS);
-        let rows: Vec<_> = (first..first + 8192)
-            .chain([last, last])
-            .enumerate()
-            .map(|(i, block)| Committed {
-                ctid: (u64::from(block) << u16::BITS) | (1 + (i % 2) as u64),
-                snapshot_xid: 7,
-            })
-            .collect();
-        let mut bytes = Vec::new();
-        DeleteSegment::write(rows.iter().copied(), &mut bytes)?;
-        let bytes = OwnedBytes::new(bytes);
-        let (legacy, _) = DeleteSegment::split_summary(bytes.clone())?;
-        let stored = DeleteRun::from(vec![DeleteSegment::open(bytes)?]);
-        for run in [stored, DeleteRun::from(rows.as_slice())] {
-            assert!(run.blocks(first..last).unwrap().eq(first..first + 8192));
-            assert!(run.blocks(last..u32::MAX).unwrap().eq([last]));
-        }
-        let run = DeleteRun::from(vec![DeleteSegment::open(legacy)?]);
-        assert!(run.blocks(first..last).is_none());
-        assert!(run.blocks(0..first).unwrap().next().is_none());
-        assert_eq!(run.lookup(rows[0].ctid), Some(7));
-        Ok(())
-    }
-
-    #[test]
-    fn widely_scattered_deletes_fall_back_to_exact_lookups() -> Result<()> {
-        let rows = [1, u64::from(u32::MAX - 1) << u16::BITS].map(|ctid| Committed {
-            ctid,
-            snapshot_xid: 7,
-        });
-        let mut bytes = Vec::new();
-        DeleteSegment::write(rows.iter().copied(), &mut bytes)?;
-        let run = DeleteRun::from(vec![DeleteSegment::open(OwnedBytes::new(bytes))?]);
-        assert!(run.blocks(0..u32::MAX).is_none());
-        assert_eq!(run.lookup(rows[1].ctid), Some(7));
-        Ok(())
-    }
-
-    #[test]
-    fn compressed_segments_round_trip_and_seek_across_boundaries() -> Result<()> {
-        let mut rows: Vec<_> = (0..SEGMENT_ROWS * 2)
-            .map(|n| Committed {
-                ctid: n as u64 * 3,
-                snapshot_xid: (1 << u32::BITS) + (n % 7) as u64,
-            })
-            .collect();
-        rows.push(Committed {
-            ctid: u64::MAX,
-            snapshot_xid: u64::MAX,
-        });
-        let original: Run = DeleteRun::from(rows.as_slice()).into();
-        assert!(original.range(0, u64::MAX).eq(rows.iter().copied()));
-        assert_eq!(
-            original.lookup(rows[SEGMENT_ROWS].ctid),
-            Some(rows[SEGMENT_ROWS].snapshot_xid)
-        );
-        let mut segments = Vec::new();
-        let mut size = 0;
-        for batch in rows.chunks(SEGMENT_ROWS) {
-            let mut bytes = Vec::new();
-            DeleteSegment::write(batch.iter().copied(), &mut bytes)?;
-            size += bytes.len();
-            segments.push(DeleteSegment::open(OwnedBytes::new(bytes))?);
-        }
-        assert!(size < size_of_val(rows.as_slice()));
-        let run = DeleteRun::from(segments);
-        assert!(run.range(0, u64::MAX).eq(rows.iter().copied()));
-        for row in &rows {
-            assert_eq!(run.lookup(row.ctid), Some(row.snapshot_xid));
-            if row.ctid > 0 {
-                assert_eq!(run.lookup(row.ctid - 1), None);
-            }
-        }
-        let first = rows[SEGMENT_ROWS - 1].ctid;
-        let last = rows[SEGMENT_ROWS].ctid;
-        assert!(
-            run.range(first, last)
-                .eq(rows[SEGMENT_ROWS - 1..=SEGMENT_ROWS].iter().copied())
-        );
-        assert!(run.range(first + 1, last - 1).next().is_none());
-        assert!(run.range(last, first).next().is_none());
-        assert!(run.range(u64::MAX, u64::MAX).eq(rows.last().copied()));
-        Ok(())
+        }))
     }
 }
 
 #[cfg(test)]
 mod visibility_tests {
-
     use super::*;
 
     #[test]
@@ -1426,67 +924,13 @@ mod visibility_tests {
         assert_eq!(full_xid(3.into(), next), epoch + 3);
         assert_eq!(full_xid(12.into(), next), next);
     }
-
-    #[test]
-    fn delete_blocks_coalesces_runs_and_keeps_snapshot_checks() {
-        let delete = |block: u64, snapshot_xid| Committed {
-            ctid: (block << u16::BITS) + 1,
-            snapshot_xid,
-        };
-        let view = Visibility {
-            snapshot: QuerySnapshot {
-                xmin: 13,
-                xmax: 18,
-                active: [13].into_iter().collect(),
-            },
-            runs: vec![
-                DeleteRun::from(&[delete(1, 12), delete(3, 13), delete(7, 9)][..]).into(),
-                DeleteRun::from(&[delete(2, 0), delete(3, 13), delete(6, 18)][..]).into(),
-            ],
-        };
-        assert_eq!(view.delete_blocks(0..8).unwrap(), [1..4, 6..8]);
-        assert_eq!(view.delete_blocks(2..7).unwrap(), [2..4, 6..7]);
-        assert!(view.delete_blocks(4..6).unwrap().is_empty());
-        assert!(!view.is_deleted(delete(3, 13).ctid));
-        assert!(view.is_deleted(delete(7, 9).ctid));
-    }
-
-    #[test]
-    fn point_lookup_and_range_merge_agree() {
-        let delete = |ctid, snapshot_xid| Committed { ctid, snapshot_xid };
-        let view = Visibility {
-            snapshot: QuerySnapshot {
-                xmin: 13,
-                xmax: 18,
-                active: [13, 15].into_iter().collect(),
-            },
-            runs: vec![
-                DeleteRun::from(&[delete(1, 15), delete(3, 16), delete(5, 18)][..]).into(),
-                DeleteRun::from(&[delete(2, 0), delete(3, 16), delete(4, 12)][..]).into(),
-            ],
-        };
-        assert!(view.all_inserts_visible_through(12));
-        assert!(!view.all_inserts_visible_through(13));
-        assert!(view.is_visible(1, 0));
-        assert!(!view.is_visible(1, 15));
-        assert!(!view.is_visible(1, 18));
-        assert!(view.is_visible(5, 17));
-        assert_eq!(view.deleted_ctids().collect::<Vec<_>>(), [2, 3, 4]);
-        for first in 0..=6 {
-            for last in 0..=6 {
-                let point = (first..=last).filter(|&id| view.is_deleted(id));
-                assert!(view.deleted_ctids_in_range(first, last).eq(point));
-            }
-        }
-    }
 }
 
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
     use super::{
-        MutableXmaxEntry, Outcome, PENDING_PER_PAGE, Visibility, XmaxDirectory, XmaxMaintenance,
-        full_xid,
+        MutableXmaxEntry, Outcome, PENDING_PER_PAGE, XmaxDirectory, XmaxMaintenance, full_xid,
     };
     use crate::api::HashMap;
     use crate::index::mvcc::{IndexKind, MVCCDirectory, MvccSatisfies};
@@ -1515,11 +959,12 @@ mod tests {
         let (batch, remaining) = deletes.split_at(PENDING_PER_PAGE * XLOG_FPI_BATCH_SIZE);
         directory.retire_committed(batch);
         Spi::run("SET LOCAL work_mem = '64kB'")?;
-        assert!(Visibility::load(&index, snapshot).is_none());
+        assert!(XmaxDirectory::load_visibility(&index, snapshot).is_none());
         directory.retire_committed(remaining);
         directory.maintain(XmaxMaintenance::Flush);
         assert_eq!(directory.reader().pending().count(), 0);
-        let original = Visibility::load(&index, snapshot).expect("compressed deletes fit work_mem");
+        let original = XmaxDirectory::load_visibility(&index, snapshot)
+            .expect("compressed deletes fit work_mem");
         Spi::run("RESET work_mem")?;
         assert!(
             original
@@ -1535,7 +980,7 @@ mod tests {
         assert!(!retained.contains(&first));
         assert!(original.is_deleted(first));
         assert!(
-            Visibility::load(&index, snapshot)
+            XmaxDirectory::load_visibility(&index, snapshot)
                 .unwrap()
                 .is_visible(first, 0)
         );
@@ -1546,18 +991,22 @@ mod tests {
         directory.maintain(XmaxMaintenance::Flush);
         assert_eq!(directory.reader().pending().count(), 1);
         assert!(
-            !Visibility::load(&index, &mut command)
+            !XmaxDirectory::load_visibility(&index, &mut command)
                 .unwrap()
                 .is_deleted(first)
         );
         command.curcid += 1;
         assert!(
-            Visibility::load(&index, &mut command)
+            XmaxDirectory::load_visibility(&index, &mut command)
                 .unwrap()
                 .is_deleted(first)
         );
         directory.maintain(XmaxMaintenance::Vacuum(&|_| true));
-        assert!(!Visibility::load(&index, snapshot).unwrap().has_deletes());
+        assert!(
+            !XmaxDirectory::load_visibility(&index, snapshot)
+                .unwrap()
+                .has_deletes()
+        );
         Ok(())
     }
 
@@ -1611,11 +1060,11 @@ mod tests {
                 .eq(1..=ROWS * BATCHES)
         );
         drop(dir);
-        let before = Visibility::load(&index, snapshot).unwrap();
+        let before = XmaxDirectory::load_visibility(&index, snapshot).unwrap();
         directory.retire_committed(&[(3, 0), (3, 0), (1, 0)]);
         directory.maintain(XmaxMaintenance::Flush);
         directory.maintain(XmaxMaintenance::Vacuum(&|id| id % 2 == 0));
-        let after = Visibility::load(&index, snapshot).unwrap();
+        let after = XmaxDirectory::load_visibility(&index, snapshot).unwrap();
         assert!(before.deleted_ctids().eq(1..=ROWS * BATCHES));
         assert!(after.deleted_ctids().eq((1..=ROWS * BATCHES).step_by(2)));
         Ok(())
@@ -1633,28 +1082,28 @@ mod tests {
         let mut command = *pg_sys::GetActiveSnapshot();
         command.curcid = 1;
         directory.retire_committed(&[(2, 0)]);
-        let pending = Visibility::load(&index, &mut command).unwrap();
+        let pending = XmaxDirectory::load_visibility(&index, &mut command).unwrap();
         assert!(pending.deleted_ctids().eq([2]));
         if index.need_wal() {
-            let warm = Visibility::load(&index, &mut command).unwrap();
+            let warm = XmaxDirectory::load_visibility(&index, &mut command).unwrap();
             assert!(Arc::ptr_eq(&pending.runs[0], &warm.runs[0]));
         }
         directory.retire(1, pg_sys::GetCurrentFullTransactionId(), 0);
-        let local = Visibility::load(&index, &mut command).unwrap();
+        let local = XmaxDirectory::load_visibility(&index, &mut command).unwrap();
         assert!(local.deleted_ctids().eq([1, 2]));
         command.curcid = 0;
         assert!(
-            Visibility::load(&index, &mut command)
+            XmaxDirectory::load_visibility(&index, &mut command)
                 .unwrap()
                 .deleted_ctids()
                 .eq([2])
         );
         command.curcid = 1;
         directory.maintain(XmaxMaintenance::Flush);
-        let original = Visibility::load(&index, &mut command).unwrap();
+        let original = XmaxDirectory::load_visibility(&index, &mut command).unwrap();
         assert_eq!(original.runs.len(), 2);
         if index.need_wal() {
-            let warm = Visibility::load(&index, &mut command).unwrap();
+            let warm = XmaxDirectory::load_visibility(&index, &mut command).unwrap();
             assert!(Arc::ptr_eq(&original.runs[1], &warm.runs[1]));
         }
 
@@ -1664,14 +1113,14 @@ mod tests {
         let mut metas = LinkedItemList::open(&index, block);
         assert!(!metas.freeze_mutable_segments_matching(|_| true).is_empty());
         directory.retire_committed(&[(4, 0)]);
-        let before = Visibility::load(&index, &mut command).unwrap();
+        let before = XmaxDirectory::load_visibility(&index, &mut command).unwrap();
         assert!(before.deleted_ctids().eq(1..=4));
         directory.maintain(XmaxMaintenance::Flush);
-        let after = Visibility::load(&index, &mut command).unwrap();
+        let after = XmaxDirectory::load_visibility(&index, &mut command).unwrap();
         assert!(after.deleted_ctids().eq(before.deleted_ctids()));
         assert_eq!(directory.reader().pending().count(), 1);
         directory.maintain(XmaxMaintenance::Vacuum(&|id| id == 2 || id == 3));
-        let latest = Visibility::load(&index, &mut command).unwrap();
+        let latest = XmaxDirectory::load_visibility(&index, &mut command).unwrap();
         assert!(latest.deleted_ctids().eq([1, 4]));
         assert!(before.deleted_ctids().eq(1..=4));
         Ok(())
@@ -1754,7 +1203,7 @@ mod tests {
         let mut command = *pg_sys::GetActiveSnapshot();
         command.curcid = 1;
         assert!(
-            Visibility::load(&index, &mut command)
+            XmaxDirectory::load_visibility(&index, &mut command)
                 .unwrap()
                 .is_visible(1, 0)
         );
