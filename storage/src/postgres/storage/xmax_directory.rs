@@ -35,13 +35,18 @@ use fleet::{
     Committed, DeleteRun, DeleteSegment, MAX_SEGMENT_BYTES, Run, SEGMENT_ROWS,
     Snapshot as QuerySnapshot, Visibility as SharedVisibility,
 };
+use pgrx::pg_guard;
+use pgrx::pg_sys::CmdType::{CMD_DELETE, CMD_MERGE, CMD_UPDATE};
+use pgrx::pg_sys::submodules::{ffi::pg_guard_ffi_boundary, panic::pgrx_extern_c_guard};
 use pgrx::pg_sys::{
     self, BlockNumber, CommandId, Datum, FullTransactionId, Snapshot, TransactionId,
 };
+use pgrx::pg_sys::{Oid, QueryDesc, ScanDirection};
 use pgrx::{
     PgMemoryContexts, check_for_interrupts, direct_function_call_as_datum, varlena_to_byte_slice,
 };
 use std::cell::{OnceCell, RefCell};
+use std::ffi::c_char;
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -174,6 +179,7 @@ impl<'a> XmaxDirectory<'a> {
 
     /// Lock the list of segments for reading so their pages cannot be reused while we copy them.
     fn reader(&self) -> XmaxReader<'a> {
+        Frame::drain();
         let guard = MetaPage::open(self.index)
             .page_lock(self.root, pg_sys::AccessShareLock as _, false)
             .expect("blocking xmax catalog lock");
@@ -201,12 +207,30 @@ impl<'a> XmaxDirectory<'a> {
     /// Record a delete while its transaction is still open.
     pub fn retire(&self, ctid: u64, xid: FullTransactionId, cid: CommandId) {
         let snapshot_xid = unsafe { pg_sys::GetTopFullTransactionId().value };
-        self.append(iter::once(MutableXmaxEntry {
+        let event = MutableXmaxEntry {
             ctid,
             xmax: xid.value,
             snapshot_xid,
             cmax: cid,
-        }));
+        };
+        let queued = CURRENT.with_borrow_mut(|current| {
+            let frame = current.as_mut()?;
+            if frame.owner != unsafe { pg_sys::CurrentResourceOwner } {
+                return None;
+            }
+            let key = Generation::from(self.index);
+            match frame.indexes.iter_mut().find(|(id, _)| *id == key) {
+                Some((_, events)) => events.push(event),
+                None => frame.indexes.push((key, vec![event])),
+            }
+            frame.len += 1;
+            Some(frame.len)
+        });
+        match queued {
+            Some(PENDING_PER_PAGE) => Frame::drain(),
+            Some(_) => {}
+            None => self.append(iter::once(event)),
+        }
     }
 
     /// Record deletes that an index build or merge has already verified.
@@ -909,6 +933,146 @@ impl XmaxDirectory<'_> {
             snapshot: query,
             runs,
         }))
+    }
+}
+
+// No relation handles or pins survive a table AM call.
+#[derive(Eq, PartialEq)]
+struct Generation {
+    oid: Oid,
+    tablespace: Oid,
+    file: Oid,
+}
+
+impl From<&PgSearchRelation> for Generation {
+    fn from(index: &PgSearchRelation) -> Self {
+        #[cfg(feature = "pg15")]
+        let (tablespace, file) = (index.rd_node.spcNode, index.rd_node.relNode);
+        #[cfg(not(feature = "pg15"))]
+        let (tablespace, file) = (index.rd_locator.spcOid, index.rd_locator.relNumber);
+        Self {
+            oid: index.oid(),
+            tablespace,
+            file,
+        }
+    }
+}
+
+struct Frame {
+    owner: pg_sys::ResourceOwner,
+    indexes: Vec<(Generation, Vec<MutableXmaxEntry>)>,
+    len: usize,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Frame>> = const { RefCell::new(None) };
+}
+
+// Suspend the outer statement before SPI, DDL or a read of the directory.
+// Keep the outer batch intact until append succeeds, even if a trigger
+// catches an error in a subtransaction.
+struct Suspended(Option<Frame>);
+
+impl Suspended {
+    fn enter(next: Option<Frame>) -> Self {
+        let mut saved = Self(CURRENT.take());
+        if let Some(frame) = &mut saved.0 {
+            for (key, pending) in &frame.indexes {
+                let index = PgSearchRelation::with_lock(key.oid, pg_sys::RowExclusiveLock as _);
+                assert!(Generation::from(&index) == *key, "index changed during DML");
+                XmaxDirectory::open(&index)
+                    .expect("missing xmax catalog")
+                    .append(pending.iter().copied());
+            }
+            frame.indexes.clear();
+            frame.len = 0;
+        }
+        CURRENT.set(next);
+        saved
+    }
+}
+
+// We intentionally do NOT use `impl_safe_drop!` here because restoring the outer Rust frame must run even on unwind.
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        CURRENT.set(self.0.take());
+    }
+}
+
+impl Frame {
+    fn drain() {
+        if CURRENT.with_borrow(|frame| frame.as_ref().is_some_and(|f| f.len != 0)) {
+            drop(Suspended::enter(None));
+        }
+    }
+}
+static mut PREV_RUN: pg_sys::ExecutorRun_hook_type = None;
+static mut PREV_UTILITY: pg_sys::ProcessUtility_hook_type = None;
+
+impl XmaxDirectory<'_> {
+    pub unsafe fn register_hooks() {
+        PREV_RUN = pg_sys::ExecutorRun_hook;
+        pg_sys::ExecutorRun_hook = Some(executor_run);
+        PREV_UTILITY = pg_sys::ProcessUtility_hook;
+        pg_sys::ProcessUtility_hook = Some(process_utility);
+    }
+}
+unsafe extern "C-unwind" fn executor_run(
+    desc: *mut QueryDesc,
+    direction: ScanDirection::Type,
+    count: u64,
+    #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))] execute_once: bool,
+) {
+    pgrx_extern_c_guard(|| {
+        let batch = matches!((*desc).operation, CMD_UPDATE | CMD_DELETE | CMD_MERGE)
+            && pg_sys::ParallelWorkerNumber < 0
+            && !pg_sys::IsInParallelMode();
+        let _outer = Suspended::enter(batch.then(|| Frame {
+            owner: pg_sys::CurrentResourceOwner,
+            indexes: Vec::new(),
+            len: 0,
+        }));
+        if let Some(previous) = PREV_RUN {
+            pg_guard_ffi_boundary(|| {
+                previous(
+                    desc,
+                    direction,
+                    count,
+                    #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))]
+                    execute_once,
+                )
+            });
+        } else {
+            pg_sys::standard_ExecutorRun(
+                desc,
+                direction,
+                count,
+                #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))]
+                execute_once,
+            );
+        }
+        Frame::drain();
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[rustfmt::skip]
+#[pg_guard]
+unsafe extern "C-unwind" fn process_utility(
+    plan: *mut pg_sys::PlannedStmt,
+    query: *const c_char,
+    read_only: bool,
+    context: pg_sys::ProcessUtilityContext::Type,
+    params: pg_sys::ParamListInfo,
+    env: *mut pg_sys::QueryEnvironment,
+    dest: *mut pg_sys::DestReceiver,
+    qc: *mut pg_sys::QueryCompletion,
+) {
+    let _outer = Suspended::enter(None);
+    if let Some(previous) = PREV_UTILITY {
+        pg_guard_ffi_boundary(|| previous(plan, query, read_only, context, params, env, dest, qc));
+    } else {
+        pg_sys::standard_ProcessUtility(plan, query, read_only, context, params, env, dest, qc);
     }
 }
 

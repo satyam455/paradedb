@@ -40,6 +40,7 @@ mod bootstrap;
 mod postgres;
 
 use self::postgres::customscan;
+use self::postgres::storage::xmax_directory::XmaxDirectory;
 use pgrx::*;
 
 // `#[pg_extern]`, `#[derive(PostgresType)]`, and `extension_sql!` C-ABI callbacks defined in
@@ -206,6 +207,7 @@ pub unsafe extern "C-unwind" fn _PG_init() {
     postgres::fake_aminsertcleanup::register();
 
     postgres::vacuum_index_cleanup::register();
+    XmaxDirectory::register_hooks();
 
     postgres::index_only::register_hook();
 
