@@ -36,9 +36,10 @@ use crate::api::CTID_FIELD_NAME;
 use crate::index::ctid_map;
 use crate::index::directory::build::BuildDirectory;
 use crate::index::mvcc::{LoadedSegmentMetaEntry, MVCCDirectory, MvccSatisfies};
+use crate::index::needs_rebuild;
 use crate::index::setup_tokenizers;
 use crate::index::stats::{self, LogicalBoundsByField, StatsWriter, VectorPartition};
-use crate::index::{needs_rebuild, xmin};
+use crate::index::xmin::XminMerge;
 use crate::postgres::options::DEFAULT_MUTABLE_SEGMENT_ROWS;
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::block::{STATS_EXT, SegmentMetaEntry};
@@ -1000,7 +1001,7 @@ impl Mergeable for SearchIndexMerger {
             && segment_ids.iter().all(|id| !self.directory.is_mutable(id))
             && let Some(xmax) = XmaxDirectory::open(self.directory.indexrel())
         {
-            xmin::promote(xmax, &self.directory, &self.index, segment_ids, progress)?
+            XminMerge::promote(xmax, &self.directory, &self.index, segment_ids, progress)?
         } else {
             self.merge_single_output(segment_ids, progress)?
         };

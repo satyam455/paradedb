@@ -24,7 +24,6 @@ use crate::index::reader::io_stats::Trace;
 use crate::index::segment_component::SegmentComponentReader;
 use crate::index::writer::index::SerialIndexWriter;
 use crate::index::writer::segment_component::{SegmentComponentWriter, SharedCheckpoint};
-use crate::index::xmin;
 use crate::postgres::buffile::{self, TempFileOwner};
 use crate::postgres::customscan::mpp::run_on_main_thread;
 use crate::postgres::heap::{
@@ -1217,7 +1216,7 @@ impl Directory for MVCCDirectory {
                 .collect::<Vec<_>>();
             (horizon, toast_retry_ctids)
         };
-        let provisional = xmin::prepare_build(self, meta, previous_meta)?;
+        let provisional = self.prepare_build(meta, previous_meta)?;
         let payload = payload.downcast_mut::<HashMap<PathBuf, FileEntry>>();
         unsafe {
             crate::postgres::storage::log_snapshot_conflict(&self.indexrel, horizon);

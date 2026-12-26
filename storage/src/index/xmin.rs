@@ -1,7 +1,15 @@
 // Copyright (c) 2023-2026 ParadeDB, Inc.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! An immutable column of committed insertion XIDs, in final document order.
+//! Each green segment has a `.xmin` file. It holds one 64-bit transaction ID per document,
+//! in document order, compressed with the same codecs Tantivy uses for fast fields.
+//!
+//! We write this file only once we know which inserts committed. An older query can
+//! still predate a committed insert, so it checks the ID against its snapshot. Zero
+//! means every snapshot can see the insert. A dead document is marked with `DEAD`.
+//!
+//! A segment without this file stays red. Queries check the heap until a later merge
+//! can separate committed inserts from writes that are still in progress.
 
 use crate::api::{CTID_FIELD_NAME, HashMap, HashSet};
 use crate::index::mvcc::MVCCDirectory;
@@ -35,10 +43,12 @@ fn component() -> SegmentComponent {
     SegmentComponent::Custom(XMIN_EXT.to_string())
 }
 
+/// Reads insertion IDs by Tantivy document ID.
 #[derive(Clone, Debug)]
 pub struct XminReader(Column<u64>);
 
 impl XminReader {
+    /// A missing file means the segment still needs heap checks.
     pub fn open(segment: &SegmentReader) -> anyhow::Result<Option<Self>> {
         let file = match segment.open_read(component()) {
             Ok(file) => file,
@@ -62,106 +72,219 @@ impl XminReader {
         self.0.values.get_val(doc)
     }
 
+    /// If the largest ID is old enough, a query can skip all insert checks for this segment.
     pub fn max_xmin(&self) -> u64 {
         self.0.max_value()
     }
 }
 
-/// A build is certified as a whole per segment. Concurrent builds still need validation.
-pub(super) fn prepare_build(
-    directory: &MVCCDirectory,
-    meta: &IndexMeta,
-    previous: &IndexMeta,
-) -> tantivy::Result<bool> {
-    let index = directory.indexrel();
-    if !index.is_create_index() || meta.segments.is_empty() {
-        return Ok(false);
+/// The lifetime of one indexed row, even if HOT updates gave it several heap tuples.
+struct Insertion {
+    xmin: u64,
+    xmax: Option<u64>,
+}
+
+impl Insertion {
+    /// Follow the HOT chain from its original insert to the final delete, if any.
+    /// Return None when we cannot yet tell whether the row committed.
+    /// PostgreSQL follows redirects and checks the chain links for us. A pruned root was
+    /// already globally removable, so every remaining snapshot sees the original insertion.
+    fn certify_root(fetch: &HeapFetchState, ctid: u64) -> Option<Self> {
+        let mut tid = pg_sys::ItemPointerData::default();
+        u64_to_item_pointer(ctid, &mut tid);
+        let root = tid.ip_posid;
+        let mut call_again = false;
+        let mut inserted = None;
+        unsafe {
+            loop {
+                let mut all_dead = false;
+                if !fetch.fetch_tuple(
+                    &mut tid,
+                    &raw mut pg_sys::SnapshotAnyData,
+                    &mut call_again,
+                    &mut all_dead,
+                ) {
+                    return (all_dead && inserted.is_none()).then_some(Insertion {
+                        xmin: DEAD,
+                        xmax: Some(0),
+                    });
+                }
+                let slot = fetch.buffer_heap_slot();
+                let buffer = (*slot).buffer;
+                let _lock = BorrowedBuffer::from_pg(buffer);
+                let tuple = (*slot).base.tuple;
+                let mut xmax = pg_sys::InvalidTransactionId;
+                let status = pg_sys::HeapTupleSatisfiesVacuumHorizon(tuple, buffer, &mut xmax);
+                match status {
+                    HTSV_Result::HEAPTUPLE_DEAD => {
+                        return Some(Self {
+                            xmin: DEAD,
+                            xmax: Some(0),
+                        });
+                    }
+                    HTSV_Result::HEAPTUPLE_LIVE | HTSV_Result::HEAPTUPLE_RECENTLY_DEAD => {}
+                    _ => return None,
+                }
+                let header = (*tuple).t_data;
+                let xmin = match inserted {
+                    Some(xmin) => xmin,
+                    None if tid.ip_posid != root
+                        || u32::from((*header).t_infomask) & pg_sys::HEAP_XMIN_FROZEN
+                            == pg_sys::HEAP_XMIN_FROZEN =>
+                    {
+                        0
+                    }
+                    None => committed_xid((*header).t_choice.t_heap.t_xmin)?,
+                };
+                if status == HTSV_Result::HEAPTUPLE_LIVE {
+                    return Some(Self { xmin, xmax: None });
+                }
+                if u32::from((*header).t_infomask2) & pg_sys::HEAP_HOT_UPDATED == 0 {
+                    return Some(Self {
+                        xmin,
+                        xmax: Some(committed_xid(xmax)?),
+                    });
+                }
+                inserted = Some(xmin);
+            }
+        }
     }
-    let Some(xmax) = XmaxDirectory::open(index) else {
-        return Ok(false);
-    };
-    let old: HashSet<_> = previous.segments.iter().map(SegmentMeta::id).collect();
-    let files = ManagedDirectory::wrap(Box::new(directory.clone()))?;
-    let heap = HeapFetchState::new(&index.heap_relation().expect("an index has a heap relation"));
-    for segment in meta.segments.iter().filter(|s| !old.contains(&s.id())) {
-        let mut xmins = Vec::with_capacity(segment.max_doc() as usize);
+}
+
+impl MVCCDirectory {
+    /// A new segment can start green if we can resolve every row. A concurrent build
+    /// still has to validate the segment before queries can use it.
+    pub(super) fn prepare_build(
+        &self,
+        meta: &IndexMeta,
+        previous: &IndexMeta,
+    ) -> tantivy::Result<bool> {
+        let index = self.indexrel();
+        if !index.is_create_index() || meta.segments.is_empty() {
+            return Ok(false);
+        }
+        let Some(xmax) = XmaxDirectory::open(index) else {
+            return Ok(false);
+        };
+        let old: HashSet<_> = previous.segments.iter().map(SegmentMeta::id).collect();
+        let files = ManagedDirectory::wrap(Box::new(self.clone()))?;
+        let heap =
+            HeapFetchState::new(&index.heap_relation().expect("an index has a heap relation"));
+        for segment in meta.segments.iter().filter(|s| !old.contains(&s.id())) {
+            SegmentXmins {
+                files: &files,
+                segment,
+            }
+            .write_build(&heap, &xmax)?;
+        }
+        Ok(unsafe { !(*index.rd_index).indisready })
+    }
+}
+
+/// Pairs the CTID and insertion ID columns of a finished segment by document ID.
+struct SegmentXmins<'a> {
+    files: &'a ManagedDirectory,
+    segment: &'a SegmentMeta,
+}
+
+impl SegmentXmins<'_> {
+    /// Leave the entire segment red if we find even one unresolved insert.
+    fn write_build(&self, heap: &HeapFetchState, xmax: &XmaxDirectory<'_>) -> tantivy::Result<()> {
+        let mut xmins = Vec::with_capacity(self.segment.max_doc() as usize);
         let mut retired = Vec::new();
-        for (doc, ctid) in ctids(&files, segment)?.values.iter().enumerate() {
-            if doc.is_multiple_of(CANCEL_INTERVAL as usize) && directory.wants_cancel() {
+        for (doc, ctid) in self.ctids()?.values.iter().enumerate() {
+            if doc.is_multiple_of(CANCEL_INTERVAL as usize) && self.files.wants_cancel() {
                 return Err(TantivyError::Cancelled);
             }
-            let Some(Insertion { xmin, xmax }) = certify_root(&heap, ctid) else {
-                break;
+            let Some(insertion) = Insertion::certify_root(heap, ctid) else {
+                return Ok(());
             };
-            xmins.push(xmin);
-            if let Some(xmax) = xmax {
-                retired.push((ctid, xmax));
+            xmins.push(insertion.xmin);
+            if let Some(xid) = insertion.xmax {
+                retired.push((ctid, xid));
             }
         }
-        if xmins.len() == segment.max_doc() as usize {
-            xmax.retire_committed(&retired);
-            write_xmins(&files, segment, &xmins)?;
+        xmax.retire_committed(&retired);
+        self.write(&xmins)
+    }
+
+    /// A merge can change document IDs. Match the new documents to their inserts by CTID.
+    fn write_merged(&self, columns: Vec<Insertions>, sorted: bool) -> tantivy::Result<()> {
+        let mut xmins = Vec::with_capacity(self.segment.max_doc() as usize);
+        let output = self.ctids()?;
+        if sorted {
+            let mut known = merge_sorted(columns);
+            for ctid in output.values.iter() {
+                let (id, xmin) = known.next().expect("missing merged xmin");
+                assert_eq!(ctid, id, "merged CTID order changed");
+                xmins.push(xmin);
+            }
+            assert!(known.next().is_none());
+        } else {
+            let known: HashMap<_, _> = columns.into_iter().flatten().collect();
+            xmins.extend(output.values.iter().map(|ctid| known[&ctid]));
         }
+        self.write(&xmins)
     }
-    Ok(unsafe { !(*index.rd_index).indisready })
-}
 
-fn ctids(files: &ManagedDirectory, segment: &SegmentMeta) -> tantivy::Result<Column<u64>> {
-    let uuid = segment.id().uuid_string();
-    let fast = SegmentMetaEntryImmutable::path(&uuid, SegmentComponent::FastFields);
-    let fast = ColumnarReader::open(files.open_read(&fast)?)?;
-    let handles = fast.read_columns(CTID_FIELD_NAME)?;
-    if let [handle] = handles.as_slice()
-        && let DynamicColumn::U64(ctids) = handle.open()?
-        && ctids.num_docs() == segment.max_doc()
-        && ctids.get_cardinality() == Cardinality::Full
-    {
-        return Ok(ctids);
+    /// Reuse green segments without visiting the heap. Skip deleted documents because
+    /// a new row may have reused their CTID.
+    fn certified_input(&self) -> tantivy::Result<Insertions> {
+        let uuid = self.segment.id().uuid_string();
+        let path = |part| SegmentMetaEntryImmutable::path(&uuid, part);
+        let ctids = self.ctids()?;
+        let xmins = XminReader::read(
+            self.files.open_read(&path(component()))?,
+            self.segment.max_doc(),
+        )?;
+        let alive = if self.segment.num_deleted_docs() == 0 {
+            None
+        } else {
+            let file = self.files.open_read(&path(SegmentComponent::Delete))?;
+            Some(AliveBitSet::open(file.read_bytes()?))
+        };
+        Ok(Box::new(
+            (0..self.segment.max_doc())
+                .filter(move |&doc| alive.as_ref().is_none_or(|bits| bits.is_alive(doc)))
+                .map(move |doc| (ctids.values.get_val(doc), xmins.get(doc))),
+        ))
     }
-    Err(TantivyError::SystemError(format!(
-        "invalid CTID column for {uuid}"
-    )))
+
+    fn ctids(&self) -> tantivy::Result<Column<u64>> {
+        let uuid = self.segment.id().uuid_string();
+        let fast = SegmentMetaEntryImmutable::path(&uuid, SegmentComponent::FastFields);
+        let fast = ColumnarReader::open(self.files.open_read(&fast)?)?;
+        let handles = fast.read_columns(CTID_FIELD_NAME)?;
+        if let [handle] = handles.as_slice()
+            && let DynamicColumn::U64(ctids) = handle.open()?
+            && ctids.num_docs() == self.segment.max_doc()
+            && ctids.get_cardinality() == Cardinality::Full
+        {
+            return Ok(ctids);
+        }
+        Err(TantivyError::SystemError(format!(
+            "invalid CTID column for {uuid}"
+        )))
+    }
+
+    fn write(&self, xmins: &[u64]) -> tantivy::Result<()> {
+        assert_eq!(self.segment.max_doc() as usize, xmins.len());
+        let mut output = self
+            .files
+            .open_write(&self.segment.relative_path(component()))?;
+        serialize_column_mappable_to_u64(
+            SerializableColumnIndex::Full,
+            &xmins,
+            &[CodecType::Bitpacked, CodecType::BlockwiseLinearV2],
+            &mut output,
+            COLUMN_VERSION,
+        )?;
+        output.terminate()?;
+        Ok(())
+    }
 }
 
-/// Reuse certified insertions in CTID order. Deleted slots must never supply the XID
-/// for a new document that reuses the same heap address.
-fn certified_input(
-    files: &ManagedDirectory,
-    segment: &SegmentMeta,
-) -> tantivy::Result<impl Iterator<Item = (u64, u64)> + use<>> {
-    let uuid = segment.id().uuid_string();
-    let path = |part| SegmentMetaEntryImmutable::path(&uuid, part);
-    let ctids = ctids(files, segment)?;
-    let xmins = XminReader::read(files.open_read(&path(component()))?, segment.max_doc())?;
-    let alive = if segment.num_deleted_docs() == 0 {
-        None
-    } else {
-        let file = files.open_read(&path(SegmentComponent::Delete))?;
-        Some(AliveBitSet::open(file.read_bytes()?))
-    };
-    Ok((0..segment.max_doc())
-        .filter(move |&doc| alive.as_ref().is_none_or(|bits| bits.is_alive(doc)))
-        .map(move |doc| (ctids.values.get_val(doc), xmins.get(doc))))
-}
-
-fn write_xmins(
-    files: &ManagedDirectory,
-    segment: &SegmentMeta,
-    xmins: &[u64],
-) -> tantivy::Result<()> {
-    assert_eq!(segment.max_doc() as usize, xmins.len());
-    let mut output = files.open_write(&segment.relative_path(component()))?;
-    serialize_column_mappable_to_u64(
-        SerializableColumnIndex::Full,
-        &xmins,
-        &[CodecType::Bitpacked, CodecType::BlockwiseLinearV2],
-        &mut output,
-        COLUMN_VERSION,
-    )?;
-    output.terminate()?;
-    Ok(())
-}
-
+/// The input segments and documents Tantivy should copy into one output segment.
 #[derive(Default)]
 struct MergeInputs {
     segments: Vec<Segment>,
@@ -169,6 +292,7 @@ struct MergeInputs {
 }
 
 impl MergeInputs {
+    /// Only build a mask when the output needs some of the segment's live documents.
     fn add(&mut self, segment: &Segment, docs: Option<BitSet>) -> tantivy::Result<()> {
         let mask = match docs {
             Some(docs) if docs.len() == 0 => return Ok(()),
@@ -207,61 +331,127 @@ impl MergeInputs {
     }
 }
 
-/// Split immutable inputs before writing either output. Only a certified output gets an
-/// xmin column, so an unresolved insert cannot be offloaded or appear in both segments.
-pub(super) fn promote(
-    xmax: XmaxDirectory,
-    directory: &MVCCDirectory,
-    index: &Index,
-    ids: &[SegmentId],
-    progress: &mut dyn FnMut(MergePhase<'_>),
-) -> tantivy::Result<bool> {
-    let mut previous = index.load_metas()?;
-    let selected: HashSet<_> = ids.iter().copied().collect();
-    previous.segments.retain(|s| selected.contains(&s.id()));
-    assert_eq!(previous.segments.len(), ids.len(), "missing merge input");
-    let mut green = MergeInputs::default();
-    let mut red = MergeInputs::default();
-    let files = index.directory();
-    let mut columns: Vec<Box<dyn Iterator<Item = (u64, u64)>>> = Vec::new();
-    let mut heap = None;
-    let mut retired = Vec::new();
-    let mut discarded = 0u64;
-    for meta in &previous.segments {
-        if meta.num_docs() == 0 {
-            continue;
+type Insertions = Box<dyn Iterator<Item = (u64, u64)>>;
+
+/// A merge can produce two immutable segments. Committed inserts go into the green
+/// segment. Unresolved inserts stay in a red segment so they can be checked again.
+#[derive(Default)]
+pub(super) struct XminMerge {
+    green: MergeInputs,
+    red: MergeInputs,
+    columns: Vec<Insertions>,
+    retired: Vec<(u64, u64)>,
+    discarded: u64,
+}
+
+impl XminMerge {
+    /// Publish both outputs together so a document can never appear in both.
+    pub(super) fn promote(
+        xmax: XmaxDirectory,
+        directory: &MVCCDirectory,
+        index: &Index,
+        ids: &[SegmentId],
+        progress: &mut dyn FnMut(MergePhase<'_>),
+    ) -> tantivy::Result<bool> {
+        let mut previous = index.load_metas()?;
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        previous.segments.retain(|s| selected.contains(&s.id()));
+        assert_eq!(previous.segments.len(), ids.len(), "missing merge input");
+        let mut merge = Self::default();
+        let mut heap = None;
+        let files = index.directory();
+        for meta in &previous.segments {
+            if meta.num_docs() == 0 {
+                continue;
+            }
+            let segment = index.segment(meta.clone());
+            if directory.has_xmin(&meta.id()) {
+                merge.columns.push(
+                    SegmentXmins {
+                        files,
+                        segment: meta,
+                    }
+                    .certified_input()?,
+                );
+                merge.green.add(&segment, None)?;
+                continue;
+            }
+            let fetch = heap.get_or_insert_with(|| {
+                HeapFetchState::new(
+                    &directory
+                        .indexrel()
+                        .heap_relation()
+                        .expect("an index has a heap relation"),
+                )
+            });
+            merge.split(&segment, fetch)?;
         }
-        let segment = index.segment(meta.clone());
-        if directory.has_xmin(&meta.id()) {
-            columns.push(Box::new(certified_input(files, meta)?));
-            green.add(&segment, None)?;
-            continue;
+        drop(heap);
+
+        // Avoid rewriting the same pair on every sweep while one transaction stays open.
+        if merge.red.segments.len() == 1
+            && merge.green.segments.len() == 1
+            && directory.has_xmin(&merge.green.segments[0].id())
+            && merge.discarded == 0
+            && ids.len() == 2
+        {
+            return Ok(false);
         }
-        let fetch = heap.get_or_insert_with(|| {
-            HeapFetchState::new(
-                &directory
-                    .indexrel()
-                    .heap_relation()
-                    .expect("an index has a heap relation"),
-            )
-        });
-        let reader = SegmentReader::open(&segment)?;
-        let ctids = ctids(files, meta)?;
+        let mut next = IndexMeta {
+            segments: Vec::new(),
+            ..previous.clone()
+        };
+        if let Some(segment) = merge.green.write(index, progress)? {
+            let sorted = index
+                .settings()
+                .sort_by_field
+                .as_ref()
+                .is_some_and(|sort| sort.field == CTID_FIELD_NAME && sort.order == Order::Asc);
+            SegmentXmins {
+                files,
+                segment: &segment,
+            }
+            .write_merged(merge.columns, sorted)?;
+            next.segments.push(segment);
+        }
+        next.segments.extend(merge.red.write(index, progress)?);
+        let count = |meta: &IndexMeta| {
+            meta.segments
+                .iter()
+                .map(|s| u64::from(s.num_docs()))
+                .sum::<u64>()
+        };
+        assert_eq!(count(&next) + merge.discarded, count(&previous));
+        xmax.retire_committed(&merge.retired);
+        files.save_metas(&next, &previous, &mut ())?;
+        Ok(true)
+    }
+
+    /// Check each live document in a red segment once and select its destination.
+    fn split(&mut self, segment: &Segment, fetch: &HeapFetchState) -> tantivy::Result<()> {
+        let files = segment.index().directory();
+        let meta = segment.meta();
+        let reader = SegmentReader::open(segment)?;
+        let ctids = SegmentXmins {
+            files,
+            segment: meta,
+        }
+        .ctids()?;
         let mut committed = BitSet::with_max_value(meta.max_doc());
         let mut unresolved = BitSet::with_max_value(meta.max_doc());
         let mut certified = Vec::new();
         for doc in reader.doc_ids_alive() {
-            if doc.is_multiple_of(CANCEL_INTERVAL) && directory.wants_cancel() {
+            if doc.is_multiple_of(CANCEL_INTERVAL) && files.wants_cancel() {
                 return Err(TantivyError::Cancelled);
             }
             let ctid = ctids.values.get_val(doc);
-            match certify_root(fetch, ctid) {
-                Some(Insertion { xmin: DEAD, .. }) => discarded += 1,
+            match Insertion::certify_root(fetch, ctid) {
+                Some(Insertion { xmin: DEAD, .. }) => self.discarded += 1,
                 Some(Insertion { xmin, xmax }) => {
                     committed.insert(doc);
                     certified.push((ctid, xmin));
                     if let Some(xmax) = xmax {
-                        retired.push((ctid, xmax));
+                        self.retired.push((ctid, xmax));
                     }
                 }
                 None => {
@@ -269,127 +459,9 @@ pub(super) fn promote(
                 }
             }
         }
-        columns.push(Box::new(certified.into_iter()));
-        green.add(&segment, Some(committed))?;
-        red.add(&segment, Some(unresolved))?;
-    }
-    drop(heap);
-
-    // A long transaction can leave the same pair eligible on every sweep.
-    if red.segments.len() == 1
-        && green.segments.len() == 1
-        && directory.has_xmin(&green.segments[0].id())
-        && discarded == 0
-        && ids.len() == 2
-    {
-        return Ok(false);
-    }
-    let mut next = IndexMeta {
-        segments: Vec::new(),
-        ..previous.clone()
-    };
-    if let Some(segment) = green.write(index, progress)? {
-        let mut xmins = Vec::with_capacity(segment.max_doc() as usize);
-        let output = ctids(files, &segment)?;
-        if index
-            .settings()
-            .sort_by_field
-            .as_ref()
-            .is_some_and(|sort| sort.field == CTID_FIELD_NAME && sort.order == Order::Asc)
-        {
-            let mut known = merge_sorted(columns);
-            for ctid in output.values.iter() {
-                let (id, xmin) = known.next().expect("missing merged xmin");
-                assert_eq!(ctid, id, "merged CTID order changed");
-                xmins.push(xmin);
-            }
-            assert!(known.next().is_none());
-        } else {
-            let known: HashMap<_, _> = columns.into_iter().flatten().collect();
-            xmins.extend(output.values.iter().map(|ctid| known[&ctid]));
-        }
-        write_xmins(files, &segment, &xmins)?;
-        next.segments.push(segment);
-    }
-    next.segments.extend(red.write(index, progress)?);
-    let count = |meta: &IndexMeta| {
-        meta.segments
-            .iter()
-            .map(|s| u64::from(s.num_docs()))
-            .sum::<u64>()
-    };
-    assert_eq!(count(&next) + discarded, count(&previous));
-    xmax.retire_committed(&retired);
-    files.save_metas(&next, &previous, &mut ())?;
-    Ok(true)
-}
-
-struct Insertion {
-    xmin: u64,
-    xmax: Option<u64>,
-}
-
-/// The root supplies the insertion, the last committed HOT member supplies any deletion.
-/// PostgreSQL follows redirects and checks the chain links for us. A pruned root was
-/// already globally removable, so every remaining snapshot sees the original insertion.
-fn certify_root(fetch: &HeapFetchState, ctid: u64) -> Option<Insertion> {
-    let mut tid = pg_sys::ItemPointerData::default();
-    u64_to_item_pointer(ctid, &mut tid);
-    let root = tid.ip_posid;
-    let mut call_again = false;
-    let mut inserted = None;
-    unsafe {
-        loop {
-            let mut all_dead = false;
-            if !fetch.fetch_tuple(
-                &mut tid,
-                &raw mut pg_sys::SnapshotAnyData,
-                &mut call_again,
-                &mut all_dead,
-            ) {
-                return (all_dead && inserted.is_none()).then_some(Insertion {
-                    xmin: DEAD,
-                    xmax: Some(0),
-                });
-            }
-            let slot = fetch.buffer_heap_slot();
-            let buffer = (*slot).buffer;
-            let _lock = BorrowedBuffer::from_pg(buffer);
-            let tuple = (*slot).base.tuple;
-            let mut xmax = pg_sys::InvalidTransactionId;
-            let status = pg_sys::HeapTupleSatisfiesVacuumHorizon(tuple, buffer, &mut xmax);
-            match status {
-                HTSV_Result::HEAPTUPLE_DEAD => {
-                    return Some(Insertion {
-                        xmin: DEAD,
-                        xmax: Some(0),
-                    });
-                }
-                HTSV_Result::HEAPTUPLE_LIVE | HTSV_Result::HEAPTUPLE_RECENTLY_DEAD => {}
-                _ => return None,
-            }
-            let header = (*tuple).t_data;
-            let xmin = match inserted {
-                Some(xmin) => xmin,
-                None if tid.ip_posid != root
-                    || u32::from((*header).t_infomask) & pg_sys::HEAP_XMIN_FROZEN
-                        == pg_sys::HEAP_XMIN_FROZEN =>
-                {
-                    0
-                }
-                None => committed_xid((*header).t_choice.t_heap.t_xmin)?,
-            };
-            if status == HTSV_Result::HEAPTUPLE_LIVE {
-                return Some(Insertion { xmin, xmax: None });
-            }
-            if u32::from((*header).t_infomask2) & pg_sys::HEAP_HOT_UPDATED == 0 {
-                return Some(Insertion {
-                    xmin,
-                    xmax: Some(committed_xid(xmax)?),
-                });
-            }
-            inserted = Some(xmin);
-        }
+        self.columns.push(Box::new(certified.into_iter()));
+        self.green.add(segment, Some(committed))?;
+        self.red.add(segment, Some(unresolved))
     }
 }
 
