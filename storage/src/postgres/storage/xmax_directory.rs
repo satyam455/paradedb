@@ -1512,10 +1512,15 @@ mod tests {
         let snapshot = pg_sys::GetActiveSnapshot();
         let count = (PENDING_PER_PAGE * XLOG_FPI_BATCH_SIZE * 2 + 1) as u64;
         let deletes: Vec<_> = (1..=count).rev().map(|i| ((i << 16) | 1, 0)).collect();
-        directory.retire_committed(&deletes);
+        let (batch, remaining) = deletes.split_at(PENDING_PER_PAGE * XLOG_FPI_BATCH_SIZE);
+        directory.retire_committed(batch);
+        Spi::run("SET LOCAL work_mem = '64kB'")?;
+        assert!(Visibility::load(&index, snapshot).is_none());
+        directory.retire_committed(remaining);
         directory.maintain(XmaxMaintenance::Flush);
         assert_eq!(directory.reader().pending().count(), 0);
-        let original = Visibility::load(&index, snapshot).unwrap();
+        let original = Visibility::load(&index, snapshot).expect("compressed deletes fit work_mem");
+        Spi::run("RESET work_mem")?;
         assert!(
             original
                 .deleted_ctids()

@@ -282,7 +282,10 @@ unsafe extern "C-unwind" fn relation_vacuum(
     params: VacuumOptions,
     strategy: BufferAccessStrategy,
 ) {
-    if let Some(active) = Participants::open(rel) {
+    // Native freezing has priority. Expired transaction outcomes have a heap fallback.
+    if !(*params).is_wraparound
+        && let Some(active) = Participants::open(rel)
+    {
         for index in &active.indexes {
             (active.hooks.before_vacuum)(index);
         }
