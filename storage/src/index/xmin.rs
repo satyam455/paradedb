@@ -1,15 +1,17 @@
 // Copyright (c) 2023-2026 ParadeDB, Inc.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Each green segment has a `.xmin` file. It holds one 64-bit transaction ID per document,
-//! in document order, compressed with the same codecs Tantivy uses for fast fields.
+//! A query can check a segment's visibility in the index or ask PostgreSQL to
+//! check the heap. The difference is whether the segment has a `.xmin` file.
 //!
-//! We write this file only once we know which inserts committed. An older query can
-//! still predate a committed insert, so it checks the ID against its snapshot. Zero
-//! means every snapshot can see the insert. A dead document is marked with `DEAD`.
+//! We write this file once we know which inserts committed. It stores one 64-bit
+//! transaction ID per document, in document order, using Tantivy's fast field
+//! compression. An older snapshot can still miss a committed insert, so the query
+//! checks the ID against its snapshot. Zero means every snapshot can see the
+//! insert. `DEAD` marks a document that no snapshot can see.
 //!
-//! A segment without this file stays red. Queries check the heap until a later merge
-//! can separate committed inserts from writes that are still in progress.
+//! Without this file, queries check the heap. A later merge can separate committed
+//! inserts from writes that are still in progress.
 
 use crate::api::{CTID_FIELD_NAME, HashMap, HashSet};
 use crate::index::mvcc::MVCCDirectory;
@@ -241,8 +243,8 @@ impl BuildXmins {
 }
 
 impl MVCCDirectory {
-    /// A new segment can start green if we can resolve every row. A concurrent build
-    /// still has to validate the segment before queries can use it.
+    /// Write the xmin column at build time if we can resolve every row. Concurrent
+    /// builds still need validation before queries can use the index.
     pub(super) fn prepare_build(
         &self,
         meta: &IndexMeta,
@@ -294,7 +296,7 @@ struct SegmentXmins<'a> {
 }
 
 impl SegmentXmins<'_> {
-    /// Leave the entire segment red if we find even one unresolved insert.
+    /// One unresolved insert keeps the whole segment on heap visibility checks.
     fn write_build(
         &self,
         mut lookup: impl FnMut(u64) -> Option<Insertion>,
@@ -337,8 +339,8 @@ impl SegmentXmins<'_> {
         self.write(&xmins)
     }
 
-    /// Reuse green segments without visiting the heap. Skip deleted documents because
-    /// a new row may have reused their CTID.
+    /// Reuse the existing xmin column. Skip deleted documents because a new row
+    /// may have reused their CTID.
     fn certified_input(&self) -> tantivy::Result<Insertions> {
         let uuid = self.segment.id().uuid_string();
         let path = |part| SegmentMetaEntryImmutable::path(&uuid, part);
@@ -443,12 +445,12 @@ impl MergeInputs {
 
 type Insertions = Box<dyn Iterator<Item = (u64, u64)>>;
 
-/// A merge can produce two immutable segments. Committed inserts go into the green
-/// segment. Unresolved inserts stay in a red segment so they can be checked again.
+/// A merge can produce two immutable segments. Queries check committed inserts
+/// against the snapshot in the index. Only unresolved inserts need a heap lookup.
 #[derive(Default)]
 pub(super) struct XminMerge {
-    green: MergeInputs,
-    red: MergeInputs,
+    index_checked: MergeInputs,
+    heap_checked: MergeInputs,
     columns: Vec<Insertions>,
     retired: Vec<(u64, u64)>,
     discarded: u64,
@@ -483,7 +485,7 @@ impl XminMerge {
                     }
                     .certified_input()?,
                 );
-                merge.green.add(&segment, None)?;
+                merge.index_checked.add(&segment, None)?;
                 continue;
             }
             let fetch = heap.get_or_insert_with(|| {
@@ -499,9 +501,9 @@ impl XminMerge {
         drop(heap);
 
         // Avoid rewriting the same pair on every sweep while one transaction stays open.
-        if merge.red.segments.len() == 1
-            && merge.green.segments.len() == 1
-            && directory.has_xmin(&merge.green.segments[0].id())
+        if merge.heap_checked.segments.len() == 1
+            && merge.index_checked.segments.len() == 1
+            && directory.has_xmin(&merge.index_checked.segments[0].id())
             && merge.discarded == 0
             && ids.len() == 2
         {
@@ -511,7 +513,7 @@ impl XminMerge {
             segments: Vec::new(),
             ..previous.clone()
         };
-        if let Some(segment) = merge.green.write(index, progress)? {
+        if let Some(segment) = merge.index_checked.write(index, progress)? {
             let sorted = index
                 .settings()
                 .sort_by_field
@@ -524,7 +526,8 @@ impl XminMerge {
             .write_merged(merge.columns, sorted)?;
             next.segments.push(segment);
         }
-        next.segments.extend(merge.red.write(index, progress)?);
+        next.segments
+            .extend(merge.heap_checked.write(index, progress)?);
         let count = |meta: &IndexMeta| {
             meta.segments
                 .iter()
@@ -537,7 +540,7 @@ impl XminMerge {
         Ok(true)
     }
 
-    /// Check each live document in a red segment once and select its destination.
+    /// Check the heap once per live document to decide which output it belongs in.
     fn split(&mut self, segment: &Segment, fetch: &HeapFetchState) -> tantivy::Result<()> {
         let files = segment.index().directory();
         let meta = segment.meta();
@@ -570,8 +573,8 @@ impl XminMerge {
             }
         }
         self.columns.push(Box::new(certified.into_iter()));
-        self.green.add(segment, Some(committed))?;
-        self.red.add(segment, Some(unresolved))
+        self.index_checked.add(segment, Some(committed))?;
+        self.heap_checked.add(segment, Some(unresolved))
     }
 }
 
@@ -619,14 +622,14 @@ mod tests {
     #[pg_test]
     fn mutable_flush_stays_immutable_and_heap_checked() {
         Spi::run(
-            "CREATE TABLE red_flush (id bigint, body text) USING paradedb_heap;
-             CREATE INDEX red_flush_idx ON red_flush USING paradedb (id, body)
+            "CREATE TABLE heap_checked_flush (id bigint, body text) USING paradedb_heap;
+             CREATE INDEX heap_checked_flush_idx ON heap_checked_flush USING paradedb (id, body)
                  WITH (mutable_segment_rows=5, layer_sizes='0', background_layer_sizes='0');
-             INSERT INTO red_flush SELECT g, 'apple' FROM generate_series(1,5) g;
-             INSERT INTO red_flush SELECT g, 'pear' FROM generate_series(6,10) g;",
+             INSERT INTO heap_checked_flush SELECT g, 'apple' FROM generate_series(1,5) g;
+             INSERT INTO heap_checked_flush SELECT g, 'pear' FROM generate_series(6,10) g;",
         )
         .unwrap();
-        let oid = Spi::get_one("SELECT 'red_flush_idx'::regclass::oid")
+        let oid = Spi::get_one("SELECT 'heap_checked_flush_idx'::regclass::oid")
             .unwrap()
             .unwrap();
         let index = PgSearchRelation::open(oid);
@@ -649,7 +652,8 @@ mod tests {
         assert!(!directory.is_mutable(&metas[0].id()));
         assert!(!directory.has_xmin(&metas[0].id()));
         assert_eq!(
-            Spi::get_one::<i64>("SELECT count(*) FROM red_flush WHERE body ||| 'apple'").unwrap(),
+            Spi::get_one::<i64>("SELECT count(*) FROM heap_checked_flush WHERE body ||| 'apple'")
+                .unwrap(),
             Some(5)
         );
     }

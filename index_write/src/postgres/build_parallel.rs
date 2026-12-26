@@ -33,6 +33,7 @@ use crate::postgres::build_partitioning::{
     BuildPartitioning, PartitionRouter, plan_partition_boundaries,
 };
 use crate::postgres::build_status::{BuildStatus, IndexBuild, ParticipantReport, Partition};
+use crate::postgres::catalog::OidExt;
 use crate::postgres::composite::CompositeSlotValues;
 use crate::postgres::heap::{ExpressionState, HeapDocFetcher, HeapFetchState, PrefetchWindow};
 use crate::postgres::locks::Spinlock;
@@ -472,8 +473,7 @@ impl<'a> BuildWorker<'a> {
             if !self.config.concurrent()
                 && build_state.partitioning.is_none()
                 && XmaxDirectory::open(&self.indexrel).is_some()
-                && (*self.heaprel.rd_rel).relam
-                    == pg_sys::get_table_am_oid(c"paradedb_heap".as_ptr(), true)
+                && (*self.heaprel.rd_rel).relam.is_paradedb_heap()
             {
                 if scan_desc.is_null() {
                     // Start the same serial scan the heap AM would open. It ends the scan.
@@ -1440,7 +1440,7 @@ unsafe extern "C-unwind" fn build_callback(
             .as_mut()
             .expect("build_callback: writer should be set");
         if let Some(scan) = build_state.heap_scan {
-            // SAFETY: paradedb_heap keeps the current tuple pinned for this callback.
+            // SAFETY: the heap scan pins the current tuple for this callback.
             writer
                 .build_xmins()
                 .capture(scan.as_ref(), ctid_u64, tuple_is_alive);

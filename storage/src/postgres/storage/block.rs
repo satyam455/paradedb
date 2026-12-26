@@ -1415,15 +1415,15 @@ mod tests {
         assert!(full.get_component_paths().any(|path| path == bitmap_path));
         let bytes = encoded(full);
         assert_eq!(decoded(&bytes[..bytes.len() - 2]), full);
-        let mut green = full;
-        if let SegmentMetaEntryContent::Immutable(content) = &mut green.content {
+        let mut with_xmin = full;
+        if let SegmentMetaEntryContent::Immutable(content) = &mut with_xmin.content {
             content.xmin = file(14);
             content.provisional = true;
         }
-        assert_eq!(decoded(encoded(green)), green);
-        assert_eq!(green.byte_size(), 7800);
-        assert_eq!(green.xmin(), file(14));
-        assert!(green.is_provisional());
+        assert_eq!(decoded(encoded(with_xmin)), with_xmin);
+        assert_eq!(with_xmin.byte_size(), 7800);
+        assert_eq!(with_xmin.xmin(), file(14));
+        assert!(with_xmin.is_provisional());
         let norm_era = entry_with(file(8), file(10), file(9), file(11), file(12), None);
         let bytes = encoded(norm_era);
         assert_eq!(decoded(&bytes[..bytes.len() - 3]), norm_era);
