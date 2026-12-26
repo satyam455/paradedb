@@ -26,7 +26,7 @@ use crate::postgres::build_parallel::build_index;
 use crate::postgres::build_partitioning::{
     check_fast_dims, normalized_dims, partition_vector_field,
 };
-use crate::postgres::catalog::OidExt;
+use crate::postgres::catalog::{OidExt, PARADEDB_HEAP};
 use crate::postgres::options::BM25IndexOptions;
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::custom_rmgr;
@@ -138,6 +138,16 @@ pub extern "C-unwind" fn ambuild(
             && heap.relam.is_paradedb_heap()
         {
             XmaxDirectory::create(&index_relation);
+        } else if index_relation.options().remote_storage() {
+            error!(
+                "remote_storage requires a permanent table using {}",
+                PARADEDB_HEAP.to_string_lossy()
+            );
+        }
+        if index_relation.options().remote_storage() && !fleet::configured() {
+            error!(
+                "remote_storage requires PARADEDB_FLEET_SOCKET in the PostgreSQL server environment"
+            );
         }
     }
 
