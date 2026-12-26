@@ -24,6 +24,7 @@ use crate::index::reader::io_stats::Trace;
 use crate::index::segment_component::SegmentComponentReader;
 use crate::index::writer::index::SerialIndexWriter;
 use crate::index::writer::segment_component::{SegmentComponentWriter, SharedCheckpoint};
+use crate::index::xmin;
 use crate::postgres::buffile::{self, TempFileOwner};
 use crate::postgres::customscan::mpp::run_on_main_thread;
 use crate::postgres::heap::{
@@ -32,12 +33,13 @@ use crate::postgres::heap::{
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::block::{
     CTID_MAP_EXT, FileEntry, MVCCEntry, STATS_EXT, SegmentFileDetails, SegmentMetaEntry,
-    SegmentMetaEntryContent, SegmentMetaEntryImmutable, SegmentMetaEntryMutable,
+    SegmentMetaEntryContent, SegmentMetaEntryImmutable, SegmentMetaEntryMutable, XMIN_EXT,
     bm25_max_free_space,
 };
 use crate::postgres::storage::buffer::{BufferManager, PinnedBuffer};
 use crate::postgres::storage::metadata::MetaPage;
 use crate::postgres::storage::mutable_cache::{self, MutableCacheKey};
+use crate::postgres::storage::xmax_directory::XmaxDirectory;
 use crate::postgres::storage::{LinkedItemList, MAX_BUFFERS_TO_EXTEND_BY};
 use crate::postgres::utils::ActiveSnapshotGuard;
 use common::dst;
@@ -407,6 +409,7 @@ pub(crate) struct MaterializedMutableSegment<D = Arc<dyn Directory>> {
     /// Heap CTIDs skipped because recently dead external TOAST values are unsafe
     /// to read. A merge preserves them in bounded frozen mutable segments to retry later.
     pub(crate) toast_retry_ctids: Vec<u64>,
+    skipped_docs: u32,
 }
 
 impl LoadedSegmentMetaEntry {
@@ -636,6 +639,7 @@ impl MVCCDirectory {
                             cache_generation: Some(generation),
                             snapshot_conflict_horizon: pg_sys::InvalidTransactionId,
                             toast_retry_ctids: Vec::new(),
+                            skipped_docs: 0,
                         });
                         return Some(generation);
                     }
@@ -655,6 +659,13 @@ impl MVCCDirectory {
                 LoadedSegmentMetaEntry::Memory { .. } => true,
             })
             .unwrap_or(false)
+    }
+
+    pub fn has_xmin(&self, id: &SegmentId) -> bool {
+        matches!(
+            self.all_entries.lock().get(id),
+            Some(LoadedSegmentMetaEntry::Persisted { entry, .. }) if entry.xmin.is_some()
+        )
     }
 
     /// Whether a mutable segment's in-memory index has been built. `None` for a persisted
@@ -752,6 +763,7 @@ impl MVCCDirectory {
                         cache_generation,
                         snapshot_conflict_horizon: pg_sys::InvalidTransactionId,
                         toast_retry_ctids: Vec::new(),
+                        skipped_docs: 0,
                     }
                 } else {
                     // Maintenance must recheck heap visibility instead of retaining cached dead rows.
@@ -761,6 +773,7 @@ impl MVCCDirectory {
                         cache_generation: None,
                         snapshot_conflict_horizon: materialized.snapshot_conflict_horizon,
                         toast_retry_ctids: materialized.toast_retry_ctids,
+                        skipped_docs: materialized.skipped_docs,
                     }
                 };
                 let _ = directory.set(materialized);
@@ -807,10 +820,10 @@ impl MVCCDirectory {
                 }))
             }
             LoadedSegmentMetaEntry::Memory { .. } => {
-                // Mutable segments have neither plugin component; avoid materializing them for a probe.
+                // Mutable segments lack these files. Avoid materializing them for a probe.
                 if matches!(
                     path.extension().and_then(|ext| ext.to_str()),
-                    Some(STATS_EXT | CTID_MAP_EXT)
+                    Some(STATS_EXT | CTID_MAP_EXT | XMIN_EXT)
                 ) {
                     return Err(TantivyError::OpenDirectoryError(
                         OpenDirectoryError::DoesNotExist(path.to_path_buf()),
@@ -937,7 +950,7 @@ impl MVCCDirectory {
                     tantivy_meta.num_docs() as usize
                         - directory
                             .get()
-                            .map_or(0, |materialized| materialized.toast_retry_ctids.len())
+                            .map_or(0, |materialized| materialized.skipped_docs as usize)
                 }
             })
     }
@@ -1158,7 +1171,6 @@ impl Directory for MVCCDirectory {
             IndexKind::Search,
             "xmax replacements include pending entries"
         );
-        let payload = payload.downcast_mut::<HashMap<PathBuf, FileEntry>>();
         // Save Schema and IndexSettings if this is the first time
         save_schema(&self.indexrel, &meta.schema)
             .map_err(|err| tantivy::TantivyError::SchemaError(err.to_string()))?;
@@ -1205,6 +1217,8 @@ impl Directory for MVCCDirectory {
                 .collect::<Vec<_>>();
             (horizon, toast_retry_ctids)
         };
+        let provisional = xmin::prepare_build(self, meta, previous_meta)?;
+        let payload = payload.downcast_mut::<HashMap<PathBuf, FileEntry>>();
         unsafe {
             crate::postgres::storage::log_snapshot_conflict(&self.indexrel, horizon);
             self.publish(
@@ -1213,6 +1227,7 @@ impl Directory for MVCCDirectory {
                     previous_ids: previous_meta.segments.iter().map(SegmentMeta::id).collect(),
                     mutable: toast_retry_segments(&self.indexrel, &toast_retry_ctids)
                         .map_err(|e| TantivyError::InternalError(e.to_string()))?,
+                    provisional,
                 },
                 payload,
             )
@@ -1407,12 +1422,10 @@ impl Directory for MVCCDirectory {
             if let Some(LoadedSegmentMetaEntry::Memory { directory, .. }) =
                 entries.get(&segment.id())
                 && let Some(materialized) = directory.get()
-                && !materialized.toast_retry_ctids.is_empty()
+                && materialized.skipped_docs > 0
             {
-                *segment = inventory.new_segment_meta(
-                    segment.id(),
-                    segment.max_doc() - materialized.toast_retry_ctids.len() as u32,
-                );
+                *segment = inventory
+                    .new_segment_meta(segment.id(), segment.max_doc() - materialized.skipped_docs);
             }
         }
         Ok(meta)
@@ -1579,23 +1592,30 @@ fn index_memory_segment(
         query_visible,
     );
 
+    let flushing = matches!(
+        mvcc_style,
+        MvccSatisfies::Mergeable | MvccSatisfies::VacuumMerge { .. }
+    );
+    let skip_dead = flushing && XmaxDirectory::open(indexrel).is_some();
+    let mut skipped_docs = 0;
     let mut toast_retry_ctids = Vec::new();
     let mut per_row_context = pgrx::PgMemoryContexts::new("pg_search mutable materialization");
     for (i, &ctid) in ctids.iter().enumerate() {
         if i % 100 == 0 && matches!(mvcc_style, MvccSatisfies::VacuumMerge { .. }) {
             crate::postgres::utils::vacuum_delay_point();
         }
-        // Missing rows retain empty document slots; unsafe TOAST is deferred only for merges.
+        // Query readers need stable document IDs. A flush can omit dead rows.
         unsafe {
             per_row_context.switch_to(|context| -> anyhow::Result<()> {
                 let doc = match fetcher.fetch_doc(ctid) {
+                    Ok(None) if skip_dead => {
+                        skipped_docs += 1;
+                        context.reset();
+                        return Ok(());
+                    }
                     Ok(doc) => doc.unwrap_or_default(),
-                    Err(RecentlyDeadExternalToast)
-                        if matches!(
-                            mvcc_style,
-                            MvccSatisfies::Mergeable | MvccSatisfies::VacuumMerge { .. }
-                        ) =>
-                    {
+                    Err(RecentlyDeadExternalToast) if flushing => {
+                        skipped_docs += 1;
                         toast_retry_ctids.push(ctid);
                         context.reset();
                         return Ok(());
@@ -1618,6 +1638,7 @@ fn index_memory_segment(
         cache_generation: None,
         snapshot_conflict_horizon: fetcher.snapshot_conflict_horizon(),
         toast_retry_ctids,
+        skipped_docs,
     })
 }
 

@@ -36,13 +36,14 @@ use crate::api::CTID_FIELD_NAME;
 use crate::index::ctid_map;
 use crate::index::directory::build::BuildDirectory;
 use crate::index::mvcc::{LoadedSegmentMetaEntry, MVCCDirectory, MvccSatisfies};
-use crate::index::needs_rebuild;
 use crate::index::setup_tokenizers;
 use crate::index::stats::{self, LogicalBoundsByField, StatsWriter, VectorPartition};
+use crate::index::{needs_rebuild, xmin};
 use crate::postgres::options::DEFAULT_MUTABLE_SEGMENT_ROWS;
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::block::{STATS_EXT, SegmentMetaEntry};
 use crate::postgres::storage::metadata::MetaPage;
+use crate::postgres::storage::xmax_directory::XmaxDirectory;
 use crate::postgres::utils::{format_bytes, format_u64_ctid};
 use crate::schema::SearchIndexSchema;
 use pgrx::pg_sys::panic::ErrorReport;
@@ -962,7 +963,7 @@ pub trait Mergeable {
     /// merges to potentially use their previously-occupied space.
     ///
     /// Returns whether the input segments were replaced, even if no indexed rows remain.
-    /// An ordinary merge returns false when TOAST retries cannot be consolidated.
+    /// Returns false when there is no consolidation or promotion to perform.
     ///
     /// It is your responsibility to ensure any necessary locking is handled externally
     ///
@@ -995,6 +996,34 @@ impl Mergeable for SearchIndexMerger {
             "segment was already merged by this merger instance"
         );
 
+        let replaced = if matches!(*self.directory.mvcc_style, MvccSatisfies::Mergeable)
+            && segment_ids.iter().all(|id| !self.directory.is_mutable(id))
+            && let Some(xmax) = XmaxDirectory::open(self.directory.indexrel())
+        {
+            xmin::promote(xmax, &self.directory, &self.index, segment_ids, progress)?
+        } else {
+            self.merge_single_output(segment_ids, progress)?
+        };
+        if !replaced {
+            return Ok(false);
+        }
+        unsafe {
+            // SAFETY:  The important thing here is that these segments are not used in any way
+            // after their pins are dropped, and [`SearchIndexMerger`] ensures that
+            self.directory.drop_pins(segment_ids)?;
+            self.merged_segment_ids.extend(segment_ids.iter().cloned());
+        }
+
+        Ok(true)
+    }
+}
+
+impl SearchIndexMerger {
+    fn merge_single_output(
+        &mut self,
+        segment_ids: &[SegmentId],
+        progress: &mut dyn FnMut(MergePhase<'_>),
+    ) -> Result<bool> {
         // Materialize mutable inputs to identify unsafe TOAST reads; immutable inputs are unchanged.
         for segment_id in segment_ids {
             self.directory.memory_directory(segment_id)?;
@@ -1079,13 +1108,6 @@ impl Mergeable for SearchIndexMerger {
                     })
                 );
             });
-        }
-
-        unsafe {
-            // SAFETY:  The important thing here is that these segments are not used in any way
-            // after their pins are dropped, and [`SearchIndexMerger`] ensures that
-            self.directory.drop_pins(segment_ids)?;
-            self.merged_segment_ids.extend(segment_ids.iter().cloned());
         }
 
         Ok(true)
