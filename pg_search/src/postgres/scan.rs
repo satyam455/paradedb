@@ -159,7 +159,10 @@ pub extern "C-unwind" fn amrescan(
 
         amendscan(scan);
 
-        let indexrel = scan.indexRelation;
+        let indexrel = unsafe { PgSearchRelation::from_pg(scan.indexRelation) };
+        if unsafe { indexrel.snapshot_precedes_build(scan.xs_snapshot) } {
+            indexrel.report_snapshot_too_old();
+        }
         let keys = if nkeys == 0 {
             &[]
         } else {
@@ -169,7 +172,7 @@ pub extern "C-unwind" fn amrescan(
             }
         };
 
-        (unsafe { PgSearchRelation::from_pg(indexrel) }, keys)
+        (indexrel, keys)
     };
 
     // build a Boolean "must" clause of all the ScanKeys

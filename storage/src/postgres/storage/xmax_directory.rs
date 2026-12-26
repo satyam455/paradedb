@@ -1112,6 +1112,9 @@ impl Visibility {
         if !(flags.indisvalid && flags.indisready && flags.indislive) {
             return None;
         }
+        if index.snapshot_precedes_build(snapshot) {
+            index.report_snapshot_too_old();
+        }
         let query = QuerySnapshot::capture(snapshot)?;
         let mut runs;
         let mut deleted = Vec::new();

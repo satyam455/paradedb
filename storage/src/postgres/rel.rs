@@ -33,7 +33,10 @@ use crate::postgres::storage::xmax_directory::XmaxDirectory;
 use crate::postgres::utils::FieldSource;
 use crate::schema::SearchIndexSchema;
 use pgrx::pg_sys::WalLevel::WAL_LEVEL_REPLICA;
-use pgrx::{PgList, PgTupleDesc, name_data_to_str, pg_sys};
+use pgrx::pg_sys::panic::ErrorReport;
+use pgrx::{
+    PgList, PgLogLevel, PgSqlErrorCode, PgTupleDesc, function_name, name_data_to_str, pg_sys,
+};
 use std::error::Error;
 use std::fmt::{Debug, Display, Formatter};
 use std::num::NonZeroUsize;
@@ -356,6 +359,20 @@ impl PgSearchRelation {
         self.is_valid() && self.is_ready() && self.is_live()
     }
 
+    pub fn snapshot_too_old(&self) -> bool {
+        unsafe {
+            if self.rd_index.is_null() || (*self.rd_rel).relkind as u8 != pg_sys::RELKIND_INDEX {
+                return false;
+            }
+            let snapshot = if pg_sys::ActiveSnapshotSet() {
+                pg_sys::GetActiveSnapshot()
+            } else {
+                null_mut()
+            };
+            self.snapshot_precedes_build(snapshot)
+        }
+    }
+
     /// # Safety
     /// The snapshot must be null or a live PostgreSQL snapshot for this scan.
     pub unsafe fn snapshot_precedes_build(&self, snapshot: pg_sys::Snapshot) -> bool {
@@ -388,6 +405,21 @@ impl PgSearchRelation {
         }
         // Only the committed file survives, so we need no transaction status lookup.
         pg_sys::XidInMVCCSnapshot((xid as u32).into(), snapshot)
+    }
+
+    pub fn report_snapshot_too_old(&self) -> ! {
+        ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!(
+                "index \"{}\" cannot be used with this transaction snapshot",
+                self.name()
+            ),
+            function_name!(),
+        )
+        .set_detail("The index build may have skipped row versions visible to this snapshot.")
+        .set_hint("Retry in a new transaction that can see the index build.")
+        .report(PgLogLevel::ERROR);
+        unreachable!()
     }
 
     /// Returns true when Postgres is actively validating this index during
@@ -748,7 +780,10 @@ impl PgSearchRelation {
     /// rule field of a synonym index holds the keys of rules, so it can't answer a query on its
     /// own table, and hot-standby or post-promotion blocked indexes cannot serve queries either.
     pub fn unusable_scan_cost(&self) -> Option<f64> {
-        if crate::postgres::utils::in_hot_standby() || self.blocked_after_promotion() {
+        if crate::postgres::utils::in_hot_standby()
+            || self.blocked_after_promotion()
+            || self.snapshot_too_old()
+        {
             return Some(SYNONYM_INDEX_SCAN_COST);
         }
         match self.index_type() {
