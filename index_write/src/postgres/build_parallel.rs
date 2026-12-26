@@ -38,6 +38,7 @@ use crate::postgres::heap::{ExpressionState, HeapDocFetcher, HeapFetchState, Pre
 use crate::postgres::locks::Spinlock;
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::buffer::BufferManager;
+use crate::postgres::storage::xmax_directory::XmaxDirectory;
 use crate::postgres::tuplesort::Int8Sorter;
 use crate::postgres::utils::{
     collect_composites_for_unpacking, get_field_value, row_to_search_document,
@@ -51,7 +52,7 @@ use pgrx::{
 use std::ffi::CString;
 use std::num::NonZeroUsize;
 use std::os::raw::c_int;
-use std::ptr::{NonNull, addr_of_mut};
+use std::ptr::{NonNull, addr_of_mut, null_mut};
 use std::sync::OnceLock;
 use std::time::Instant;
 use tantivy::{SegmentMeta, TantivyDocument};
@@ -465,6 +466,28 @@ impl<'a> BuildWorker<'a> {
                     BuildPhase::Indexing
                 });
             let scan = Instant::now();
+            let mut scan_desc = self.table_scan_desc.map_or(null_mut(), NonNull::as_ptr);
+            // Partitioned builds hand rows to other workers. Concurrent builds can change
+            // while we scan. Both still check the heap when the final segment is ready.
+            if !self.config.concurrent()
+                && build_state.partitioning.is_none()
+                && XmaxDirectory::open(&self.indexrel).is_some()
+                && (*self.heaprel.rd_rel).relam
+                    == pg_sys::get_table_am_oid(c"paradedb_heap".as_ptr(), true)
+            {
+                if scan_desc.is_null() {
+                    // Start the same serial scan the heap AM would open. It ends the scan.
+                    scan_desc = pg_sys::table_beginscan_strat(
+                        self.heaprel.as_ptr(),
+                        &raw mut pg_sys::SnapshotAnyData,
+                        0,
+                        null_mut(),
+                        true,
+                        true,
+                    );
+                }
+                build_state.heap_scan = NonNull::new(scan_desc.cast());
+            }
             let reltuples = pg_sys::table_index_build_scan(
                 self.heaprel.as_ptr(),
                 self.indexrel.as_ptr(),
@@ -473,16 +496,14 @@ impl<'a> BuildWorker<'a> {
                 true,
                 Some(build_callback),
                 addr_of_mut!(build_state).cast(),
-                self.table_scan_desc
-                    .as_ref()
-                    .map(|x| x.as_ptr())
-                    .unwrap_or(std::ptr::null_mut()),
+                scan_desc,
             );
 
             pgrx::debug1!(
                 "build_worker {worker_number}: scanned {reltuples} tuples in {:.3}s",
                 scan.elapsed().as_secs_f64()
             );
+            build_state.heap_scan = None;
             if build_state.partitioning.is_none() {
                 // The scan indexed every row it delivered.
                 let indexed = build_state.status.indexed();
@@ -779,6 +800,8 @@ impl PartitionSpill {
 
 /// Internal state used by each parallel build worker
 struct WorkerBuildState<'a> {
+    // Valid only inside the heap's build callback.
+    heap_scan: Option<NonNull<pg_sys::HeapScanDescData>>,
     writer: Option<SerialIndexWriter>,
     categorized_fields: Vec<(SearchField, CategorizedFieldData)>,
     rule_check: Option<RuleCheck>,
@@ -893,6 +916,7 @@ impl<'a> WorkerBuildState<'a> {
             .transpose()?;
 
         Ok(Self {
+            heap_scan: None,
             writer: Some(writer),
             categorized_fields,
             rule_check,
@@ -1359,7 +1383,7 @@ unsafe extern "C-unwind" fn build_callback(
     ctid: pg_sys::ItemPointer,
     values: *mut pg_sys::Datum,
     isnull: *mut bool,
-    _tuple_is_alive: bool,
+    tuple_is_alive: bool,
     state: *mut std::os::raw::c_void,
 ) {
     check_for_interrupts();
@@ -1411,10 +1435,17 @@ unsafe extern "C-unwind" fn build_callback(
             rule_check.check(&doc);
         }
 
-        build_state
+        let writer = build_state
             .writer
             .as_mut()
-            .expect("build_callback: writer should be set")
+            .expect("build_callback: writer should be set");
+        if let Some(scan) = build_state.heap_scan {
+            // SAFETY: paradedb_heap keeps the current tuple pinned for this callback.
+            writer
+                .build_xmins()
+                .capture(scan.as_ref(), ctid_u64, tuple_is_alive);
+        }
+        writer
             .insert(doc, ctid_u64, || {
                 build_state.status.enter(BuildPhase::Committing)
             })

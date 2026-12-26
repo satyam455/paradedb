@@ -39,7 +39,7 @@ use crate::index::mvcc::{LoadedSegmentMetaEntry, MVCCDirectory, MvccSatisfies};
 use crate::index::needs_rebuild;
 use crate::index::setup_tokenizers;
 use crate::index::stats::{self, LogicalBoundsByField, StatsWriter, VectorPartition};
-use crate::index::xmin::XminMerge;
+use crate::index::xmin::{BuildXmins, XminMerge};
 use crate::postgres::options::DEFAULT_MUTABLE_SEGMENT_ROWS;
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::block::{STATS_EXT, SegmentMetaEntry};
@@ -49,6 +49,7 @@ use crate::postgres::utils::{format_bytes, format_u64_ctid};
 use crate::schema::SearchIndexSchema;
 use pgrx::pg_sys::panic::ErrorReport;
 use pgrx::{PgLogLevel, PgSqlErrorCode, function_name};
+use std::any::Any;
 use std::io::Write;
 
 pub(crate) struct PendingSegment {
@@ -265,6 +266,7 @@ pub struct SerialIndexWriter {
 }
 
 struct BuildSegments {
+    xmins: BuildXmins,
     directory: BuildDirectory,
     index: Index,
     disk_guard: Option<DiskSpaceGuard>,
@@ -358,6 +360,7 @@ impl SerialIndexWriter {
         let mut index = writer.index.clone();
         *index.directory_mut() = ManagedDirectory::wrap(Box::new(directory.clone()))?;
         writer.build = Some(BuildSegments {
+            xmins: BuildXmins::new(writer.config.memory_budget.get()),
             directory,
             index,
             disk_guard: None,
@@ -366,6 +369,14 @@ impl SerialIndexWriter {
             streamed: None,
         });
         Ok(writer)
+    }
+
+    pub fn build_xmins(&mut self) -> &mut BuildXmins {
+        &mut self
+            .build
+            .as_mut()
+            .expect("writer must be an index build")
+            .xmins
     }
 
     /// Starts a partition of `ctids` rows on a build writer that drains partitions, before its
@@ -870,9 +881,13 @@ impl SerialIndexWriter {
             segments: new_metas,
             ..current_metas.clone()
         };
+        let payload: &mut dyn Any = match &mut self.build {
+            Some(build) => &mut build.xmins,
+            None => &mut (),
+        };
         self.index
             .directory()
-            .save_metas(&new_index_meta, &previous_index_meta, &mut ())?;
+            .save_metas(&new_index_meta, &previous_index_meta, payload)?;
         Ok(())
     }
 }

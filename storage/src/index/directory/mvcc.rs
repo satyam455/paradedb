@@ -1216,7 +1216,7 @@ impl Directory for MVCCDirectory {
                 .collect::<Vec<_>>();
             (horizon, toast_retry_ctids)
         };
-        let provisional = self.prepare_build(meta, previous_meta)?;
+        let provisional = self.prepare_build(meta, previous_meta, payload.downcast_ref())?;
         let payload = payload.downcast_mut::<HashMap<PathBuf, FileEntry>>();
         unsafe {
             crate::postgres::storage::log_snapshot_conflict(&self.indexrel, horizon);
