@@ -29,9 +29,10 @@ use crate::postgres::merge::{
     warn_unsupported_vector_merge,
 };
 use crate::postgres::ps_status::{MERGING, set_ps_display_suffix};
+use crate::postgres::storage::LinkedItemList;
 use crate::postgres::storage::block::{MVCCEntry, SegmentMetaEntry};
 use crate::postgres::storage::metadata::MetaPage;
-use crate::postgres::storage::{LinkedItemList, mvcc};
+use crate::postgres::storage::xmax_directory::{XmaxDirectory, XmaxMaintenance};
 use common::dst;
 use pgrx::bgworkers::{BackgroundWorker, BackgroundWorkerBuilder, SignalWakeFlags};
 use pgrx::{
@@ -310,8 +311,10 @@ unsafe extern "C-unwind" fn mutable_sweep_database(database: pg_sys::Datum) {
                                 return;
                             }
                             PgTryBuilder::new(AssertUnwindSafe(|| {
-                                if !idle_xmax.is_empty() {
-                                    mvcc::sweep(&index, &idle_xmax);
+                                if !idle_xmax.is_empty()
+                                    && let Some(xmax) = XmaxDirectory::open(&index)
+                                {
+                                    xmax.maintain(XmaxMaintenance::Idle(&idle_xmax));
                                 }
                                 if idle_mutable_segments.is_empty() {
                                     if !needs_merge {

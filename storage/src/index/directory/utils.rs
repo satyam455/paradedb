@@ -28,7 +28,7 @@ use crate::postgres::storage::block::{
 };
 use crate::postgres::storage::linked_items::RetainItem;
 use crate::postgres::storage::metadata::MetaPage;
-use crate::postgres::storage::mvcc::{lock_xmax_catalog, xmax_metadata};
+use crate::postgres::storage::xmax_directory::XmaxDirectory;
 use anyhow::Result;
 use pgrx::pg_sys;
 use std::path::PathBuf;
@@ -220,7 +220,7 @@ pub(super) unsafe fn save_new_metas(
 
     let page = MetaPage::open(indexrel);
     let mut catalog = directory.kind.segment_metas(&page);
-    let guard = (directory.kind == IndexKind::Xmax).then(|| lock_xmax_catalog(&page, &catalog));
+    let guard = (directory.kind == IndexKind::Xmax).then(|| page.lock_xmax_catalog(&catalog));
     let mut linked_list = catalog.atomically();
 
     //
@@ -604,7 +604,7 @@ pub unsafe fn load_metas(
             payload: None,
             persisted_custom_extensions: vec![STATS_EXT.to_string(), CTID_MAP_EXT.to_string()],
         },
-        IndexKind::Xmax => xmax_metadata(),
+        IndexKind::Xmax => XmaxDirectory::metadata(),
     };
     meta.segments = alive_segments;
     meta.opstamp = opstamp.unwrap_or(0);

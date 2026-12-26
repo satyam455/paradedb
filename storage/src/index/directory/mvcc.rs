@@ -370,7 +370,7 @@ pub enum MvccSatisfies {
 
 impl MvccSatisfies {
     pub fn directory(self, index_relation: &PgSearchRelation) -> MVCCDirectory {
-        MVCCDirectory::with_mvcc_style(index_relation, self)
+        MVCCDirectory::open(index_relation, IndexKind::Search, self)
     }
 }
 
@@ -499,23 +499,15 @@ unsafe impl Send for MVCCDirectory {}
 unsafe impl Sync for MVCCDirectory {}
 
 impl MVCCDirectory {
-    pub fn parallel_worker(index_relation: &PgSearchRelation, view: SegmentView) -> Self {
-        Self::with_mvcc_style(index_relation, MvccSatisfies::ParallelWorker(view))
-    }
-
     pub fn indexrel(&self) -> &PgSearchRelation {
         &self.indexrel
     }
 
-    pub fn with_mvcc_style(index_relation: &PgSearchRelation, mvcc_style: MvccSatisfies) -> Self {
-        Self::new(index_relation, IndexKind::Search, mvcc_style)
-    }
-
-    pub(crate) fn open(index_relation: &PgSearchRelation, kind: IndexKind) -> Self {
-        Self::new(index_relation, kind, MvccSatisfies::Snapshot)
-    }
-
-    fn new(index_relation: &PgSearchRelation, kind: IndexKind, mvcc_style: MvccSatisfies) -> Self {
+    pub(crate) fn open(
+        index_relation: &PgSearchRelation,
+        kind: IndexKind,
+        mvcc_style: MvccSatisfies,
+    ) -> Self {
         Self {
             io_stats: None,
             indexrel: Clone::clone(index_relation),

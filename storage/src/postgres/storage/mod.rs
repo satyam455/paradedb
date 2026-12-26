@@ -113,11 +113,11 @@ pub mod linked_items;
 pub mod merge;
 pub mod metadata;
 pub mod mutable_cache;
-pub mod mvcc;
 #[cfg(not(any(feature = "pg15", feature = "pg16", feature = "pg17")))]
 mod recent_buffer;
 pub mod utils;
 mod xlog;
+pub mod xmax_directory;
 
 pub use self::linked_bytes::{LinkedBytesList, LinkedBytesListWriter};
 pub use self::linked_items::LinkedItemList;
