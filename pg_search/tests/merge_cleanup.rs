@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+use pgrx::pg_sys::PGPROC_MAX_CACHED_SUBXIDS;
 use postgres::{Client, Error, NoTls, Row, types::FromSqlOwned};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, Once};
@@ -335,7 +336,7 @@ impl Fixture {
         );
         assert_eq!(
             self.value::<i64>(&format!(
-                "SELECT count(*) FROM {} WHERE body @@@ 'alpha'",
+                "SELECT count(*) FROM {} WHERE body ||| 'alpha'",
                 self.table
             )),
             expected
@@ -361,6 +362,281 @@ fn assert_vacuum_error(actor: Actor) {
             .get::<_, i64>(0),
         0
     );
+}
+
+fn assert_mvcc_count(client: &mut Client, expected: i64, independent: bool) {
+    let query = "SELECT count(*) FROM mvcc_snapshot WHERE id @@@ pdb.all()";
+    let plan: Vec<String> = client
+        .query(
+            &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {query}"),
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(
+        independent
+            == plan.iter().any(|line| line
+                .trim()
+                .strip_prefix("Index MVCC Segments: ")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n > 0)),
+        "{plan:#?}"
+    );
+    assert_eq!(
+        client.query_one(query, &[]).unwrap().get::<_, i64>(0),
+        expected
+    );
+}
+
+fn create_snapshot_index(writer: &mut Client) {
+    let rows = i64::from(IMMUTABLE_SEGMENT_ROWS);
+    writer
+        .batch_execute(&format!(
+            "CREATE EXTENSION IF NOT EXISTS pg_search;
+         SET max_parallel_workers_per_gather = 0;
+         DROP TABLE IF EXISTS mvcc_snapshot;
+         CREATE TABLE mvcc_snapshot(id int PRIMARY KEY, body text)
+           USING paradedb_heap WITH (autovacuum_enabled=false);
+         INSERT INTO mvcc_snapshot SELECT i, 'alpha' FROM generate_series(1,{rows}) i;"
+        ))
+        .unwrap();
+    writer.batch_execute(
+        "CREATE INDEX mvcc_snapshot_idx ON mvcc_snapshot USING paradedb(id,body)
+           WITH (mutable_segment_rows=0, target_segment_count=1, layer_sizes='0', background_layer_sizes='0')"
+    ).unwrap();
+}
+
+#[test]
+fn index_mvcc_promotes_only_committed_inserts() {
+    let _schedule = SCHEDULE.lock().unwrap_or_else(|error| error.into_inner());
+    let (mut reader, mut writer, mut merger) = (connect(), connect(), connect());
+    for client in [&mut reader, &mut writer, &mut merger] {
+        client
+            .batch_execute("SET max_parallel_workers_per_gather = 0")
+            .unwrap();
+    }
+    merger
+        .batch_execute(
+            "CREATE EXTENSION IF NOT EXISTS pg_search;
+         DROP TABLE IF EXISTS mvcc_snapshot;
+         CREATE TABLE mvcc_snapshot(id int PRIMARY KEY, body text)
+           USING paradedb_heap WITH (autovacuum_enabled=false);
+         CREATE INDEX mvcc_snapshot_idx ON mvcc_snapshot USING paradedb(id,body)
+           WITH (mutable_segment_rows=4, layer_sizes='0', background_layer_sizes='0');
+         INSERT INTO mvcc_snapshot VALUES (1,'apple'), (2,'apple')",
+        )
+        .unwrap();
+    let merge = |client: &mut Client| {
+        client
+            .batch_execute("SELECT paradedb.test_merge_index('mvcc_snapshot_idx')")
+            .unwrap();
+        client
+            .query(
+                "SELECT mutable, num_docs::bigint FROM pdb.index_info('mvcc_snapshot_idx')
+                      WHERE visible ORDER BY num_docs",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert!(!row.get::<_, bool>(0));
+                row.get::<_, i64>(1)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    reader
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .unwrap();
+    assert_mvcc_count(&mut reader, 2, false);
+    writer
+        .batch_execute("BEGIN; INSERT INTO mvcc_snapshot VALUES (3,'apple'), (4,'apple')")
+        .unwrap();
+    assert_eq!(merge(&mut merger), [4]);
+    assert_mvcc_count(&mut merger, 2, false);
+
+    merger
+        .batch_execute(
+            "INSERT INTO mvcc_snapshot VALUES (5,'apple'), (6,'apple');
+                          INSERT INTO mvcc_snapshot VALUES (7,'apple'), (8,'apple')",
+        )
+        .unwrap();
+    assert_eq!(merge(&mut merger), [4, 4]);
+    assert_eq!(merge(&mut merger), [2, 6]);
+    assert_mvcc_count(&mut merger, 6, true);
+    assert_mvcc_count(&mut writer, 8, true);
+    assert_mvcc_count(&mut reader, 2, true);
+
+    writer.batch_execute("COMMIT").unwrap();
+    assert_eq!(merge(&mut merger), [8]);
+    assert_mvcc_count(&mut merger, 8, true);
+    assert_mvcc_count(&mut reader, 2, true);
+    reader.batch_execute("COMMIT").unwrap();
+    merger.batch_execute("DROP TABLE mvcc_snapshot").unwrap();
+}
+
+#[test]
+fn index_mvcc_subtransaction_snapshots() {
+    let _schedule = SCHEDULE.lock().unwrap_or_else(|error| error.into_inner());
+    let (mut reader, mut writer, mut other) = (connect(), connect(), connect());
+    create_snapshot_index(&mut writer);
+    reader
+        .batch_execute("SET max_parallel_workers_per_gather = 0")
+        .unwrap();
+    let mut rows = i64::from(IMMUTABLE_SEGMENT_ROWS);
+    for children in [1, PGPROC_MAX_CACHED_SUBXIDS + 1] {
+        writer.batch_execute("BEGIN").unwrap();
+        for child in 1..=children {
+            let id = rows + i64::from(child);
+            writer
+                .batch_execute(&format!(
+                    "SAVEPOINT child;
+                 INSERT INTO mvcc_snapshot VALUES ({id}, 'beta');
+                 RELEASE SAVEPOINT child"
+                ))
+                .unwrap();
+        }
+        // Move snapshot.xmax past the writer so visibility depends on the active XIDs.
+        other.batch_execute("SELECT pg_current_xact_id()").unwrap();
+        reader
+            .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .unwrap();
+        let independent = children <= PGPROC_MAX_CACHED_SUBXIDS;
+        assert_mvcc_count(&mut reader, rows, independent);
+        writer.batch_execute("COMMIT").unwrap();
+        writer
+            .batch_execute("SELECT paradedb.test_merge_index('mvcc_snapshot_idx')")
+            .unwrap();
+        assert_mvcc_count(&mut reader, rows, independent);
+        reader.batch_execute("COMMIT").unwrap();
+        rows += i64::from(children);
+        assert_mvcc_count(&mut reader, rows, true);
+    }
+    writer.batch_execute("DROP TABLE mvcc_snapshot").unwrap();
+}
+
+#[test]
+fn index_mvcc_repeatable_read() {
+    let _schedule = SCHEDULE.lock().unwrap_or_else(|error| error.into_inner());
+    let (mut reader, mut writer) = (connect(), connect());
+    let rows = i64::from(IMMUTABLE_SEGMENT_ROWS);
+    create_snapshot_index(&mut writer);
+    reader
+        .batch_execute(
+            "SET max_parallel_workers_per_gather = 0;
+             BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        )
+        .unwrap();
+    assert_mvcc_count(&mut reader, rows, true);
+    writer
+        .batch_execute("DELETE FROM mvcc_snapshot WHERE id % 2 = 0")
+        .unwrap();
+    assert_mvcc_count(&mut writer, rows / 2, true);
+    assert_mvcc_count(&mut reader, rows, true);
+
+    let batches = 3;
+    for batch in 1..=batches {
+        writer
+            .batch_execute(&format!(
+                "INSERT INTO mvcc_snapshot SELECT i, 'beta' FROM generate_series({},{}) i",
+                batch * rows + 1,
+                (batch + 1) * rows
+            ))
+            .unwrap();
+    }
+    let merged: i64 = writer
+        .query_one("SELECT paradedb.test_merge_index('mvcc_snapshot_idx')", &[])
+        .unwrap()
+        .get(0);
+    assert!(merged > 0);
+    let current = rows / 2 + batches * rows;
+    writer
+        .batch_execute("VACUUM (FREEZE, INDEX_CLEANUP ON) mvcc_snapshot")
+        .unwrap();
+    assert_mvcc_count(&mut reader, rows, true);
+    assert_mvcc_count(&mut writer, current, true);
+    reader.batch_execute("COMMIT").unwrap();
+    writer
+        .batch_execute("VACUUM (INDEX_CLEANUP ON) mvcc_snapshot")
+        .unwrap();
+    assert_mvcc_count(&mut reader, current, true);
+    writer.batch_execute("DROP TABLE mvcc_snapshot").unwrap();
+}
+
+#[test]
+fn index_mvcc_build_horizon() {
+    let _schedule = SCHEDULE.lock().unwrap_or_else(|error| error.into_inner());
+    let (mut reader, mut writer) = (connect(), connect());
+    writer
+        .batch_execute(
+            "CREATE EXTENSION IF NOT EXISTS pg_search;
+         SET max_parallel_workers_per_gather = 0;
+         DROP TABLE IF EXISTS mvcc_snapshot;
+         CREATE TABLE mvcc_snapshot(id int PRIMARY KEY, body text)
+           USING paradedb_heap WITH (autovacuum_enabled=false);
+         INSERT INTO mvcc_snapshot VALUES (1, 'alpha')",
+        )
+        .unwrap();
+
+    for (ddl, change, expected) in [
+        (
+            "CREATE INDEX mvcc_snapshot_idx ON mvcc_snapshot USING paradedb(id,body)",
+            "INSERT INTO mvcc_snapshot VALUES (2, 'beta')",
+            2,
+        ),
+        (
+            "REINDEX INDEX mvcc_snapshot_idx",
+            "DELETE FROM mvcc_snapshot",
+            0,
+        ),
+        (
+            "REINDEX TABLE mvcc_snapshot",
+            "UPDATE mvcc_snapshot SET body = 'beta'",
+            1,
+        ),
+    ] {
+        // Pin a snapshot without locking the index that REINDEX needs to replace.
+        reader
+            .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_current_snapshot()")
+            .unwrap();
+        writer.batch_execute(change).unwrap();
+        writer.batch_execute(ddl).unwrap();
+        assert_eq!(
+            reader
+                .query_one("SELECT body FROM mvcc_snapshot", &[])
+                .unwrap()
+                .get::<_, String>(0),
+            "alpha"
+        );
+        assert_error(
+            reader.query(
+                "SELECT count(*) FROM mvcc_snapshot WHERE body ||| 'beta'",
+                &[],
+            ),
+            "55000",
+        );
+        reader.batch_execute("ROLLBACK").unwrap();
+        assert_mvcc_count(&mut writer, expected, expected != 0);
+        assert_eq!(
+            writer
+                .query_one("SELECT paradedb.test_live_docs('mvcc_snapshot_idx')", &[])
+                .unwrap()
+                .get::<_, i64>(0),
+            expected
+        );
+        writer
+            .batch_execute(
+                "DELETE FROM mvcc_snapshot; INSERT INTO mvcc_snapshot VALUES (1, 'alpha')",
+            )
+            .unwrap();
+    }
+    writer
+        .batch_execute("REINDEX INDEX CONCURRENTLY mvcc_snapshot_idx")
+        .unwrap();
+    assert_mvcc_count(&mut writer, 1, true);
+    writer.batch_execute("DROP TABLE mvcc_snapshot").unwrap();
 }
 
 #[test]
@@ -433,6 +709,21 @@ fn index_mvcc_concurrent_build() {
         ["present (0,1)", "missing (0,3)", "validated"]
     );
 
+    let live: i64 = writer
+        .query_one("SELECT paradedb.test_live_docs('mvcc_build_idx')", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(live, 2);
+    let ids: Vec<i32> = writer
+        .query(
+            "SELECT id FROM mvcc_build WHERE mvcc_pause(id) AND id @@@ pdb.all() ORDER BY id",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(ids, [1, 3]);
     builder.batch_execute("VACUUM mvcc_build").unwrap();
     assert_eq!(events(&mut builder), ["before vacuum"]);
     writer
@@ -593,7 +884,7 @@ fn vacuum_exclusion_handoff_and_reader_barrier_are_preserved() {
     let mut reader = connect();
     reader
         .batch_execute(&format!(
-            "BEGIN; DECLARE reader CURSOR FOR SELECT id FROM {} WHERE id @@@ paradedb.all()",
+            "BEGIN; DECLARE reader CURSOR FOR SELECT id FROM {} WHERE id @@@ pdb.all()",
             fixture.table
         ))
         .unwrap();
@@ -860,7 +1151,7 @@ fn late_reader_does_not_cancel_autovacuum_waiting_for_merger() {
         .get(0);
     let late_reader = spawn(move || {
         reader.query_one(
-            "SELECT count(*) FROM merge_cleanup_autovacuum WHERE id @@@ paradedb.all()",
+            "SELECT count(*) FROM merge_cleanup_autovacuum WHERE id @@@ pdb.all()",
             &[],
         )
     });
