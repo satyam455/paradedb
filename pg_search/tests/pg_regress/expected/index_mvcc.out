@@ -82,4 +82,23 @@ SELECT count(*) FROM mvcc_docs WHERE body ||| 'apple';
 count
 900
 (1 row)
+-- Releasing the build savepoint still leaves the top-level transaction open.
+\set VERBOSITY default
+BEGIN;
+SAVEPOINT build;
+REINDEX INDEX mvcc_search;
+WARNING:  index "mvcc_search" cannot be searched until the top-level transaction commits
+RELEASE SAVEPOINT build;
+SAVEPOINT before_search;
+SELECT count(*) FROM mvcc_docs WHERE body ||| 'apple';
+ERROR:  index "mvcc_search" cannot be used with this transaction snapshot
+DETAIL:  This transaction created or rebuilt the index.
+HINT:  Run the search after the top-level transaction commits. Releasing a savepoint is not enough.
+ROLLBACK TO SAVEPOINT before_search;
+COMMIT;
+SELECT count(*) FROM mvcc_docs WHERE body ||| 'apple';
+count
+900
+(1 row)
+\set VERBOSITY terse
 DROP TABLE mvcc_docs;

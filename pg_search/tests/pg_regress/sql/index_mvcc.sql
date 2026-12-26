@@ -45,4 +45,17 @@ DELETE FROM mvcc_docs WHERE id % 2 = 0;
 VACUUM (INDEX_CLEANUP ON) mvcc_docs;
 SELECT count(*) FROM mvcc_docs WHERE id @@@ pdb.all();
 SELECT count(*) FROM mvcc_docs WHERE body ||| 'apple';
+
+-- Releasing the build savepoint still leaves the top-level transaction open.
+\set VERBOSITY default
+BEGIN;
+SAVEPOINT build;
+REINDEX INDEX mvcc_search;
+RELEASE SAVEPOINT build;
+SAVEPOINT before_search;
+SELECT count(*) FROM mvcc_docs WHERE body ||| 'apple';
+ROLLBACK TO SAVEPOINT before_search;
+COMMIT;
+SELECT count(*) FROM mvcc_docs WHERE body ||| 'apple';
+\set VERBOSITY terse
 DROP TABLE mvcc_docs;
