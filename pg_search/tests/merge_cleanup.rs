@@ -597,12 +597,14 @@ fn index_mvcc_build_horizon() {
             1,
         ),
     ] {
-        // Pin a snapshot without locking the index that REINDEX needs to replace.
+        // Assign an XID so even fresh snapshots have an xmin older than the build.
+        // Keep the old snapshot without locking the index REINDEX needs to replace.
         reader
-            .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_current_snapshot()")
+            .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_current_xact_id()")
             .unwrap();
         writer.batch_execute(change).unwrap();
         writer.batch_execute(ddl).unwrap();
+        assert_mvcc_count(&mut writer, expected, expected != 0);
         assert_eq!(
             reader
                 .query_one("SELECT body FROM mvcc_snapshot", &[])
@@ -618,7 +620,6 @@ fn index_mvcc_build_horizon() {
             "55000",
         );
         reader.batch_execute("ROLLBACK").unwrap();
-        assert_mvcc_count(&mut writer, expected, expected != 0);
         assert_eq!(
             writer
                 .query_one("SELECT paradedb.test_live_docs('mvcc_snapshot_idx')", &[])
@@ -637,6 +638,61 @@ fn index_mvcc_build_horizon() {
         .unwrap();
     assert_mvcc_count(&mut writer, 1, true);
     writer.batch_execute("DROP TABLE mvcc_snapshot").unwrap();
+}
+
+#[test]
+fn index_mvcc_build_in_progress_at_snapshot() {
+    let _schedule = SCHEDULE.lock().unwrap_or_else(|error| error.into_inner());
+    let (mut builder, mut reader) = (connect(), connect());
+    create_snapshot_index(&mut builder);
+    let rows = i64::from(IMMUTABLE_SEGMENT_ROWS);
+
+    // The reader gets a later XID, but its snapshot still lists the builder as active.
+    builder
+        .batch_execute("BEGIN; SELECT pg_current_xact_id()")
+        .unwrap();
+    reader.batch_execute("SELECT pg_current_xact_id()").unwrap();
+    reader
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_current_xact_id()")
+        .unwrap();
+    builder
+        .batch_execute(
+            "DELETE FROM mvcc_snapshot WHERE id=1;
+         SAVEPOINT build; REINDEX INDEX mvcc_snapshot_idx; RELEASE build; COMMIT",
+        )
+        .unwrap();
+    assert_mvcc_count(&mut builder, rows - 1, true);
+    assert_error(
+        reader.query(
+            "SELECT count(*) FROM mvcc_snapshot WHERE body ||| 'alpha'",
+            &[],
+        ),
+        "55000",
+    );
+    reader.batch_execute("ROLLBACK").unwrap();
+
+    // The builder itself can have a snapshot older than the rows it just indexed.
+    builder.batch_execute(
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_current_snapshot(); SAVEPOINT rebuild",
+    ).unwrap();
+    reader
+        .batch_execute("INSERT INTO mvcc_snapshot VALUES (1, 'alpha')")
+        .unwrap();
+    builder
+        .batch_execute("REINDEX INDEX mvcc_snapshot_idx")
+        .unwrap();
+    assert_error(
+        builder.query(
+            "SELECT count(*) FROM mvcc_snapshot WHERE body ||| 'alpha'",
+            &[],
+        ),
+        "55000",
+    );
+    builder.batch_execute("ROLLBACK TO rebuild").unwrap();
+    assert_mvcc_count(&mut builder, rows - 1, true);
+    builder.batch_execute("COMMIT").unwrap();
+    assert_mvcc_count(&mut builder, rows, true);
+    builder.batch_execute("DROP TABLE mvcc_snapshot").unwrap();
 }
 
 #[test]
