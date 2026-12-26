@@ -962,7 +962,7 @@ pub trait Mergeable {
     /// merges to potentially use their previously-occupied space.
     ///
     /// Returns whether the input segments were replaced, even if no indexed rows remain.
-    /// An ordinary merge returns false when entirely deferred inputs cannot be consolidated.
+    /// An ordinary merge returns false when TOAST retries cannot be consolidated.
     ///
     /// It is your responsibility to ensure any necessary locking is handled externally
     ///
@@ -995,11 +995,11 @@ impl Mergeable for SearchIndexMerger {
             "segment was already merged by this merger instance"
         );
 
-        // Materialize mutable inputs to discover deferred CTIDs; immutable inputs are unchanged.
+        // Materialize mutable inputs to identify unsafe TOAST reads; immutable inputs are unchanged.
         for segment_id in segment_ids {
             self.directory.memory_directory(segment_id)?;
         }
-        // Skip unchanged deferred inputs unless VACUUM can remove CTIDs or consolidation helps.
+        // Skip unchanged TOAST retries unless VACUUM can remove CTIDs or consolidation helps.
         if matches!(&*self.directory.mvcc_style, MvccSatisfies::Mergeable) {
             let mutable_segment_rows = self
                 .directory
@@ -1007,8 +1007,8 @@ impl Mergeable for SearchIndexMerger {
                 .mutable_segment_rows()
                 .map_or(DEFAULT_MUTABLE_SEGMENT_ROWS, |rows| rows.get());
             let entries = self.directory.all_entries.lock();
-            let mut deferred_count = 0;
-            let entirely_deferred = segment_ids.iter().all(|segment_id| {
+            let mut toast_retry_count = 0;
+            let only_toast_retries = segment_ids.iter().all(|segment_id| {
                 let Some(LoadedSegmentMetaEntry::Memory {
                     tantivy_meta,
                     directory,
@@ -1020,15 +1020,15 @@ impl Mergeable for SearchIndexMerger {
                 let count = directory
                     .get()
                     .expect("mutable input was materialized")
-                    .deferred_ctids
+                    .toast_retry_ctids
                     .len();
-                deferred_count += count;
+                toast_retry_count += count;
                 count > 0
                     && count <= mutable_segment_rows
                     && count == tantivy_meta.num_docs() as usize
             });
-            if entirely_deferred
-                && deferred_count.div_ceil(mutable_segment_rows) >= segment_ids.len()
+            if only_toast_retries
+                && toast_retry_count.div_ceil(mutable_segment_rows) >= segment_ids.len()
             {
                 drop(entries);
                 self.directory.drop_materialized(segment_ids);

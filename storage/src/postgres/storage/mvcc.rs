@@ -44,35 +44,36 @@ mod segment;
 mod visibility;
 pub use visibility::{Outcome, Visibility, committed_xid, outcome};
 
-const PENDING_PER_PAGE: usize = bm25_max_free_space() / size_of::<Pending>();
+const PENDING_PER_PAGE: usize = bm25_max_free_space() / size_of::<MutableXmaxEntry>();
 // An append can overshoot the freeze threshold by one batch.
 const MUTABLE_ROWS: usize = SEGMENT_ROWS - PENDING_PER_PAGE;
 
+/// One deletion in the xmax index's mutable segment.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C, packed)]
-struct Pending {
+struct MutableXmaxEntry {
     ctid: u64,
     xmax: u64,         // zero for an already certified build/merge deletion
     snapshot_xid: u64, // top-level for DML, physical for a certified deletion
     cmax: CommandId,
 }
 
-impl From<Pending> for PgItem {
-    fn from(mut event: Pending) -> Self {
-        let size = size_of::<Pending>();
+impl From<MutableXmaxEntry> for PgItem {
+    fn from(mut event: MutableXmaxEntry) -> Self {
+        let size = size_of::<MutableXmaxEntry>();
         let ptr = unsafe { PgMemoryContexts::CurrentMemoryContext.copy_ptr_into(&mut event, size) };
         Self(ptr.cast(), size)
     }
 }
 
-impl From<PgItem> for Pending {
+impl From<PgItem> for MutableXmaxEntry {
     fn from(PgItem(ptr, size): PgItem) -> Self {
         assert_eq!(size, size_of::<Self>());
         pod_read_unaligned(unsafe { slice::from_raw_parts(ptr.cast(), size) })
     }
 }
 
-impl Pending {
+impl MutableXmaxEntry {
     fn resolve(self, outcomes: &mut HashMap<u64, Outcome>) -> Outcome {
         if self.xmax == 0 {
             return Outcome::Committed;
@@ -114,7 +115,7 @@ pub fn retire(index: &PgSearchRelation, ctid: u64, xid: FullTransactionId, cid: 
     let snapshot_xid = unsafe { pg_sys::GetTopFullTransactionId().value };
     append(
         index,
-        iter::once(Pending {
+        iter::once(MutableXmaxEntry {
             ctid,
             xmax: xid.value,
             snapshot_xid,
@@ -126,16 +127,18 @@ pub fn retire(index: &PgSearchRelation, ctid: u64, xid: FullTransactionId, cid: 
 pub fn retire_committed(index: &PgSearchRelation, deletes: &[(u64, u64)]) {
     append(
         index,
-        deletes.iter().map(|&(ctid, snapshot_xid)| Pending {
-            ctid,
-            xmax: 0,
-            snapshot_xid,
-            cmax: 0,
-        }),
+        deletes
+            .iter()
+            .map(|&(ctid, snapshot_xid)| MutableXmaxEntry {
+                ctid,
+                xmax: 0,
+                snapshot_xid,
+                cmax: 0,
+            }),
     );
 }
 
-fn append(index: &PgSearchRelation, mut entries: impl ExactSizeIterator<Item = Pending>) {
+fn append(index: &PgSearchRelation, mut entries: impl ExactSizeIterator<Item = MutableXmaxEntry>) {
     if entries.len() == 0 {
         return;
     }
@@ -150,17 +153,6 @@ fn append(index: &PgSearchRelation, mut entries: impl ExactSizeIterator<Item = P
             maintain(index, Flush::Foreground, None);
         }
     }
-}
-
-fn events(index: &PgSearchRelation, entry: &SegmentMetaEntry) -> Vec<Pending> {
-    let SegmentMetaEntryContent::Mutable(log) = entry.content else {
-        unreachable!()
-    };
-    let list = LinkedItemList::open(index, log.header_block);
-    let count = entry.max_doc() as usize;
-    let events = unsafe { list.list(Some(count)) };
-    assert_eq!(events.len(), count, "truncated xmax log");
-    events
 }
 
 struct Directory<'a> {
@@ -184,11 +176,14 @@ impl<'a> Directory<'a> {
         })
     }
 
-    fn pending(&self) -> impl Iterator<Item = Pending> + '_ {
+    fn pending(&self) -> impl Iterator<Item = MutableXmaxEntry> + '_ {
         self.entries
             .iter()
             .filter(|e| e.is_mutable())
-            .flat_map(|e| events(self.index, e))
+            .flat_map(|e| {
+                e.mutable_entries(self.index)
+                    .expect("reading mutable xmax segment")
+            })
     }
 
     fn segments(&self) -> impl Iterator<Item = &SegmentMetaEntry> {
@@ -298,7 +293,9 @@ fn maintain(
     for entry in frozen.into_iter().take(limit) {
         check_for_interrupts();
         let mut outcomes = HashMap::default();
-        let mut pending = events(index, &entry);
+        let mut pending = entry
+            .mutable_entries::<MutableXmaxEntry>(index)
+            .expect("reading frozen xmax segment");
         let mut committed = Vec::new();
         pending.retain(|event| {
             if dead.as_mut().is_some_and(|test| test(event.ctid)) {
@@ -387,7 +384,7 @@ mod tests {
         Directory, Outcome, PENDING_PER_PAGE, Visibility, dead_ctids, enable, enabled, flush,
         outcome, retire, retire_committed, vacuum, visibility::full_xid,
     };
-    use super::{Pending, sweep};
+    use super::{MutableXmaxEntry, sweep};
     use crate::api::HashMap;
     use crate::index::mvcc::{IndexKind, MVCCDirectory};
     use crate::postgres::rel::PgSearchRelation;
@@ -576,7 +573,7 @@ mod tests {
 
         // An interrupted append wrote the item but never published its new bound.
         LinkedItemList::open(&index, log.header_block).add_items(
-            &[Pending {
+            &[MutableXmaxEntry {
                 ctid: 99,
                 xmax: 0,
                 snapshot_xid: 0,

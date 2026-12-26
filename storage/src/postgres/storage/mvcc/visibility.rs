@@ -17,7 +17,7 @@
 #![allow(clippy::missing_safety_doc, unsafe_op_in_unsafe_fn)]
 
 use super::columnar::{DeleteRun, Run};
-use super::{Committed, Directory, Pending, merge, merge_sorted};
+use super::{Committed, Directory, MutableXmaxEntry, merge, merge_sorted};
 use crate::api::{HashMap, HashSet};
 use crate::postgres::heap::HeapFetchState;
 use crate::postgres::rel::PgSearchRelation;
@@ -139,7 +139,7 @@ impl Visibility {
             let directory = Directory::read(index)?;
             runs = directory.cached_runs();
             for event in directory.pending() {
-                let Pending {
+                let MutableXmaxEntry {
                     ctid,
                     xmax,
                     snapshot_xid,

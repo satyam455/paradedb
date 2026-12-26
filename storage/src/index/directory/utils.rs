@@ -63,21 +63,23 @@ pub fn save_settings(indexrel: &PgSearchRelation, tantivy_settings: &IndexSettin
     Ok(())
 }
 
-pub(super) unsafe fn deferred_segments(
+/// Keep CTIDs whose external TOAST values could not be read safely during a merge.
+/// Publish them alongside the replacement so older snapshots can still find those rows.
+pub(super) unsafe fn toast_retry_segments(
     indexrel: &PgSearchRelation,
-    deferred_ctids: &[u64],
+    toast_retry_ctids: &[u64],
 ) -> Result<Vec<SegmentMetaEntry>> {
     let mut created_entries = Vec::new();
-    if deferred_ctids.is_empty() {
+    if toast_retry_ctids.is_empty() {
         return Ok(created_entries);
     }
     let mutable_segment_rows = indexrel
         .mutable_segment_rows()
         .map_or(DEFAULT_MUTABLE_SEGMENT_ROWS, |rows| rows.get());
-    for deferred_ctids in deferred_ctids.chunks(mutable_segment_rows) {
+    for toast_retry_ctids in toast_retry_ctids.chunks(mutable_segment_rows) {
         let (mut content, mut items) = SegmentMetaEntryMutable::create(indexrel);
         content.frozen = true;
-        for chunk in deferred_ctids.chunks(MUTABLE_CTID_WRITE_BATCH_SIZE) {
+        for chunk in toast_retry_ctids.chunks(MUTABLE_CTID_WRITE_BATCH_SIZE) {
             let additions = chunk
                 .iter()
                 .copied()
@@ -87,7 +89,7 @@ pub(super) unsafe fn deferred_segments(
         }
         created_entries.push(SegmentMetaEntry::new_mutable(
             SegmentId::generate_random(),
-            deferred_ctids.len().try_into()?,
+            toast_retry_ctids.len().try_into()?,
             pg_sys::InvalidTransactionId,
             content,
         ));

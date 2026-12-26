@@ -17,7 +17,7 @@
 #![allow(clippy::missing_safety_doc, unsafe_op_in_unsafe_fn)]
 
 use super::utils::{
-    SegmentUpdate, deferred_segments, load_metas, save_new_metas, save_schema, save_settings,
+    SegmentUpdate, load_metas, save_new_metas, save_schema, save_settings, toast_retry_segments,
 };
 use crate::api::{HashMap, HashSet};
 use crate::index::reader::io_stats::Trace;
@@ -406,7 +406,7 @@ pub(crate) struct MaterializedMutableSegment<D = Arc<dyn Directory>> {
     snapshot_conflict_horizon: pg_sys::TransactionId,
     /// Heap CTIDs skipped because recently dead external TOAST values are unsafe
     /// to read. A merge preserves them in bounded frozen mutable segments to retry later.
-    pub(crate) deferred_ctids: Vec<u64>,
+    pub(crate) toast_retry_ctids: Vec<u64>,
 }
 
 impl LoadedSegmentMetaEntry {
@@ -640,7 +640,7 @@ impl MVCCDirectory {
                             directory: cached,
                             cache_generation: Some(generation),
                             snapshot_conflict_horizon: pg_sys::InvalidTransactionId,
-                            deferred_ctids: Vec::new(),
+                            toast_retry_ctids: Vec::new(),
                         });
                         return Some(generation);
                     }
@@ -756,7 +756,7 @@ impl MVCCDirectory {
                         directory,
                         cache_generation,
                         snapshot_conflict_horizon: pg_sys::InvalidTransactionId,
-                        deferred_ctids: Vec::new(),
+                        toast_retry_ctids: Vec::new(),
                     }
                 } else {
                     // Maintenance must recheck heap visibility instead of retaining cached dead rows.
@@ -765,7 +765,7 @@ impl MVCCDirectory {
                         directory: Arc::new(materialized.directory) as Arc<dyn Directory>,
                         cache_generation: None,
                         snapshot_conflict_horizon: materialized.snapshot_conflict_horizon,
-                        deferred_ctids: materialized.deferred_ctids,
+                        toast_retry_ctids: materialized.toast_retry_ctids,
                     }
                 };
                 let _ = directory.set(materialized);
@@ -942,7 +942,7 @@ impl MVCCDirectory {
                     tantivy_meta.num_docs() as usize
                         - directory
                             .get()
-                            .map_or(0, |materialized| materialized.deferred_ctids.len())
+                            .map_or(0, |materialized| materialized.toast_retry_ctids.len())
                 }
             })
     }
@@ -1179,7 +1179,7 @@ impl Directory for MVCCDirectory {
         // Only publication retires indexed content. Lazy reads and abandoned merges must
         // not cancel standby snapshots, and a multi-segment merge needs just one record.
         let retained_ids: HashSet<_> = meta.segments.iter().map(|segment| segment.id()).collect();
-        let (horizon, deferred_ctids) = {
+        let (horizon, toast_retry_ctids) = {
             let entries = self.all_entries.lock();
             let materialized = previous_meta
                 .segments
@@ -1204,11 +1204,11 @@ impl Directory for MVCCDirectory {
                     .map(|(id, materialized)| (*id, materialized.snapshot_conflict_horizon)),
                 &retained_ids,
             );
-            let deferred_ctids = materialized
+            let toast_retry_ctids = materialized
                 .iter()
-                .flat_map(|(_, materialized)| materialized.deferred_ctids.iter().copied())
+                .flat_map(|(_, materialized)| materialized.toast_retry_ctids.iter().copied())
                 .collect::<Vec<_>>();
-            (horizon, deferred_ctids)
+            (horizon, toast_retry_ctids)
         };
         unsafe {
             crate::postgres::storage::log_snapshot_conflict(&self.indexrel, horizon);
@@ -1216,7 +1216,7 @@ impl Directory for MVCCDirectory {
                 SegmentUpdate {
                     segments: &meta.segments,
                     previous_ids: previous_meta.segments.iter().map(SegmentMeta::id).collect(),
-                    mutable: deferred_segments(&self.indexrel, &deferred_ctids)
+                    mutable: toast_retry_segments(&self.indexrel, &toast_retry_ctids)
                         .map_err(|e| TantivyError::InternalError(e.to_string()))?,
                 },
                 payload,
@@ -1412,11 +1412,11 @@ impl Directory for MVCCDirectory {
             if let Some(LoadedSegmentMetaEntry::Memory { directory, .. }) =
                 entries.get(&segment.id())
                 && let Some(materialized) = directory.get()
-                && !materialized.deferred_ctids.is_empty()
+                && !materialized.toast_retry_ctids.is_empty()
             {
                 *segment = inventory.new_segment_meta(
                     segment.id(),
-                    segment.max_doc() - materialized.deferred_ctids.len() as u32,
+                    segment.max_doc() - materialized.toast_retry_ctids.len() as u32,
                 );
             }
         }
@@ -1584,7 +1584,7 @@ fn index_memory_segment(
         query_visible,
     );
 
-    let mut deferred_ctids = Vec::new();
+    let mut toast_retry_ctids = Vec::new();
     let mut per_row_context = pgrx::PgMemoryContexts::new("pg_search mutable materialization");
     for (i, &ctid) in ctids.iter().enumerate() {
         if i % 100 == 0 && matches!(mvcc_style, MvccSatisfies::VacuumMerge { .. }) {
@@ -1601,7 +1601,7 @@ fn index_memory_segment(
                             MvccSatisfies::Mergeable | MvccSatisfies::VacuumMerge { .. }
                         ) =>
                     {
-                        deferred_ctids.push(ctid);
+                        toast_retry_ctids.push(ctid);
                         context.reset();
                         return Ok(());
                     }
@@ -1622,7 +1622,7 @@ fn index_memory_segment(
         directory,
         cache_generation: None,
         snapshot_conflict_horizon: fetcher.snapshot_conflict_horizon(),
-        deferred_ctids,
+        toast_retry_ctids,
     })
 }
 

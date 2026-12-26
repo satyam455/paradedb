@@ -699,34 +699,35 @@ impl SegmentMetaEntry {
         Ok(())
     }
 
-    /// Return a snapshot of the ctids which were valid when this SegmentMetaEntry was opened.
-    pub fn mutable_snapshot(&self, indexrel: &PgSearchRelation) -> Result<Vec<u64>, &str> {
-        let SegmentMetaEntryContent::Mutable(content) = &self.content else {
+    /// Read only the prefix published in this version of the segment catalog.
+    pub(crate) fn mutable_entries<T: From<PgItem> + Into<PgItem> + Debug + Clone>(
+        &self,
+        index: &PgSearchRelation,
+    ) -> Result<Vec<T>, &'static str> {
+        let SegmentMetaEntryContent::Mutable(content) = self.content else {
             return Err("Cannot snapshot a non-mutable segment");
         };
+        let count = self.max_doc() as usize + self.num_deleted_docs();
+        let log = LinkedItemList::open(index, content.header_block);
+        let entries = unsafe { log.list(Some(count)) };
+        assert_eq!(entries.len(), count, "truncated mutable segment");
+        Ok(entries)
+    }
 
-        let entries = unsafe {
-            content
-                .open(indexrel)
-                .list(Some(self.max_doc() as usize + self.num_deleted_docs()))
-        };
-
-        // The mutable segment is composed of Adds and Removes in some order: in order to align with
-        // the snapshot of the SegmentMeta entry as it existed when we opened it, we should only
-        // consume a prefix of all entries which might now exist (since we have not been holding a lock
-        // on it).
-        let snapshot_entries = self.header.max_doc as usize + content.num_deleted_docs as usize;
-        let expected_ctids = self.header.max_doc - content.num_deleted_docs;
+    /// Return a snapshot of the ctids which were valid when this SegmentMetaEntry was opened.
+    pub fn mutable_snapshot(&self, indexrel: &PgSearchRelation) -> Result<Vec<u64>, &str> {
+        let entries = self.mutable_entries(indexrel)?;
+        let expected_ctids = self.num_docs();
 
         let mut ctid_set =
-            HashSet::with_capacity_and_hasher(expected_ctids as usize, rustc_hash::FxBuildHasher);
-        for entry in entries.into_iter().take(snapshot_entries) {
+            HashSet::with_capacity_and_hasher(expected_ctids, rustc_hash::FxBuildHasher);
+        for entry in entries {
             match entry {
                 MutableSegmentEntry::Add(ctid) => ctid_set.insert(ctid),
                 MutableSegmentEntry::Remove(ctid) => ctid_set.remove(&ctid),
             };
         }
-        assert_eq!(ctid_set.len(), expected_ctids as usize);
+        assert_eq!(ctid_set.len(), expected_ctids);
 
         let mut ctids: Vec<_> = ctid_set.into_iter().collect();
         ctids.sort_unstable();
