@@ -437,29 +437,123 @@ impl XmaxReader<'_> {
             .flat_map(|entry| self.load(entry).into_rows())
     }
 
-    /// Reuse cached segments and keep as many as fit in work_mem for the next query.
-    fn cached_runs(&self) -> Vec<Run> {
-        let mut previous = RUNS.take();
-        let mut retained = Vec::new();
-        let mut runs = Vec::new();
+    /// Reuse cached deletes and fall back to the heap if the query would exceed work_mem.
+    fn cached_runs(
+        &self,
+        pending: impl FnOnce(usize) -> (Vec<Committed>, bool),
+    ) -> Option<Vec<Run>> {
         const BYTES_PER_KB: usize = 1024;
-        let mut budget = (unsafe { pg_sys::work_mem as usize }).saturating_mul(BYTES_PER_KB);
-        for entry in &self.immutable {
-            let key = RunKey::Immutable(entry.segment_id());
-            let run = if let Some(pos) = previous.iter().position(|(k, _)| k == &key) {
-                previous.swap_remove(pos).1
-            } else {
-                Arc::new(DeleteRun::from(vec![self.load(entry)]))
-            };
-            let bytes = XmaxIndex::cache_bytes(entry);
-            if bytes <= budget {
-                budget -= bytes;
-                retained.push((key, run.clone()));
-            }
-            runs.push(run);
+        const PENDING_BYTES: usize = size_of::<Committed>() + 2 * size_of::<(u64, Outcome)>();
+        // Budget both cold loads and cached runs. A pending delete may need
+        // outcomes for its own transaction and its parent.
+        let budget = unsafe { pg_sys::work_mem as usize } * BYTES_PER_KB;
+        let pending_versions: Vec<_> = self
+            .mutable
+            .iter()
+            .map(|e| (e.segment_id(), e.max_doc()))
+            .collect();
+        let slots = pending_versions
+            .iter()
+            .map(|(_, n)| *n as usize)
+            .sum::<usize>();
+        let bytes = self
+            .immutable
+            .iter()
+            .map(XmaxIndex::cache_bytes)
+            .sum::<usize>();
+        if bytes + slots * PENDING_BYTES > budget {
+            RUNS.take();
+            return None;
         }
-        RUNS.set(retained);
-        runs
+
+        let mut cache = RunCache {
+            previous: RUNS.take(),
+            retained: Vec::new(),
+        };
+        let mut runs = Vec::new();
+        if slots != 0 {
+            let resolved = cache.get(RunKey::Pending(pending_versions), || {
+                let (entries, reusable) = pending(slots);
+                (DeleteRun::from(entries.as_slice()), reusable)
+            });
+            if !resolved.is_empty() {
+                runs.push(resolved);
+            }
+        }
+        for entry in &self.immutable {
+            runs.push(cache.get(RunKey::Immutable(entry.segment_id()), || {
+                (DeleteRun::from(vec![self.load(entry)]), true)
+            }));
+        }
+        RUNS.set(cache.retained);
+        Some(runs)
+    }
+
+    // Only a batch of final outcomes can be reused. Store the deleting XIDs
+    // so even a query with an earlier snapshot can use the same batch.
+    unsafe fn resolve_pending(
+        &self,
+        query: &QuerySnapshot,
+        snapshot: Snapshot,
+        slots: usize,
+    ) -> (Vec<Committed>, bool) {
+        let mut deleted = Vec::with_capacity(slots);
+        let mut statuses = HashMap::default();
+        let mut heap = None;
+        let current = pg_sys::GetTopFullTransactionIdIfAny().value;
+        let mut reusable = true;
+        for event in self.pending() {
+            let MutableXmaxEntry {
+                ctid,
+                xmax,
+                snapshot_xid,
+                cmax,
+            } = event;
+            let visible_xid = if xmax == 0 {
+                snapshot_xid
+            } else if current != 0 && snapshot_xid == current {
+                reusable = false;
+                if cmax >= (*snapshot).curcid
+                    || !pg_sys::TransactionIdIsCurrentTransactionId(TransactionId::from(
+                        xmax as u32,
+                    ))
+                {
+                    continue;
+                }
+                0
+            } else {
+                match event.resolve(&mut statuses) {
+                    Outcome::Committed => snapshot_xid,
+                    Outcome::Aborted => continue,
+                    Outcome::InProgress => {
+                        reusable = false;
+                        continue;
+                    }
+                    Outcome::Unknown => {
+                        reusable = false;
+                        if !query.sees(snapshot_xid) {
+                            continue;
+                        }
+                        let fetch = heap.get_or_insert_with(|| {
+                            HeapFetchState::new(&self.index.heap_relation().expect("missing heap"))
+                        });
+                        let mut tid = pg_sys::ItemPointerData::default();
+                        u64_to_item_pointer(ctid, &mut tid);
+                        if fetch.fetch_tuple(&mut tid, snapshot, &mut false, &mut false) {
+                            continue;
+                        }
+                        0
+                    }
+                }
+            };
+            deleted.push(Committed {
+                ctid,
+                snapshot_xid: visible_xid,
+            });
+        }
+        deleted.sort_unstable();
+        deleted.dedup_by_key(|entry| entry.ctid);
+        (deleted, reusable)
     }
 }
 
@@ -467,12 +561,34 @@ impl XmaxReader<'_> {
 #[derive(Eq, PartialEq)]
 enum RunKey {
     Immutable(SegmentId),
+    Pending(Vec<(SegmentId, u32)>),
 }
 
 // Cached runs own their bytes. Only immutable segments and final transaction
 // outcomes survive a query. A mutable segment's ID and bound name a fixed prefix.
 thread_local! {
     static RUNS: RefCell<Vec<(RunKey, Run)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct RunCache {
+    previous: Vec<(RunKey, Run)>,
+    retained: Vec<(RunKey, Run)>,
+}
+
+impl RunCache {
+    fn get(&mut self, key: RunKey, load: impl FnOnce() -> (DeleteRun, bool)) -> Run {
+        let (run, reusable) = match self.previous.iter().position(|(k, _)| k == &key) {
+            Some(pos) => (self.previous.swap_remove(pos).1, true),
+            None => {
+                let (entries, reusable) = load();
+                (Arc::new(entries), reusable)
+            }
+        };
+        if reusable {
+            self.retained.push((key, run.clone()));
+        }
+        run
+    }
 }
 
 impl MetaPage {
@@ -860,6 +976,10 @@ impl From<&[Committed]> for DeleteRun {
 }
 
 impl DeleteRun {
+    fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
     /// Include the samples and per-segment reader costs in the cache estimate.
     fn cache_bytes(rows: usize, encoded: usize) -> usize {
         encoded
@@ -1116,55 +1236,9 @@ impl Visibility {
             index.report_snapshot_too_old();
         }
         let query = QuerySnapshot::capture(snapshot)?;
-        let mut runs;
-        let mut deleted = Vec::new();
-        let mut statuses = HashMap::default();
-        let mut heap = None;
-        let current = pg_sys::GetTopFullTransactionIdIfAny().value;
-        {
-            let directory = XmaxDirectory::open(index)?.reader();
-            runs = directory.cached_runs();
-            for event in directory.pending() {
-                let MutableXmaxEntry {
-                    ctid,
-                    xmax,
-                    snapshot_xid,
-                    cmax,
-                } = event;
-                let hidden = if xmax == 0 {
-                    query.sees(snapshot_xid)
-                } else if current != 0 && snapshot_xid == current {
-                    pg_sys::TransactionIdIsCurrentTransactionId(TransactionId::from(xmax as u32))
-                        && cmax < (*snapshot).curcid
-                } else if !query.sees(snapshot_xid) {
-                    false
-                } else {
-                    match event.resolve(&mut statuses) {
-                        Outcome::Committed => true,
-                        Outcome::Aborted | Outcome::InProgress => false,
-                        Outcome::Unknown => {
-                            let fetch = heap.get_or_insert_with(|| {
-                                HeapFetchState::new(&index.heap_relation().expect("missing heap"))
-                            });
-                            let mut tid = pg_sys::ItemPointerData::default();
-                            u64_to_item_pointer(ctid, &mut tid);
-                            !fetch.fetch_tuple(&mut tid, snapshot, &mut false, &mut false)
-                        }
-                    }
-                };
-                if hidden {
-                    deleted.push(Committed {
-                        ctid,
-                        snapshot_xid: 0,
-                    });
-                }
-            }
-        }
-        if !deleted.is_empty() {
-            deleted.sort_unstable();
-            deleted.dedup();
-            runs.push(DeleteRun::from(deleted.as_slice()).into());
-        }
+        let directory = XmaxDirectory::open(index)?.reader();
+        let runs =
+            directory.cached_runs(|slots| directory.resolve_pending(&query, snapshot, slots))?;
         Some(Self {
             snapshot: query,
             runs,
@@ -1341,6 +1415,7 @@ mod column_tests {
 
 #[cfg(test)]
 mod visibility_tests {
+
     use super::*;
 
     #[test]
@@ -1552,14 +1627,30 @@ mod tests {
         let directory = XmaxDirectory::create(&index);
         let mut command = *pg_sys::GetActiveSnapshot();
         command.curcid = 1;
-        directory.retire(1, pg_sys::GetCurrentFullTransactionId(), 0);
         directory.retire_committed(&[(2, 0)]);
-        directory.maintain(XmaxMaintenance::Flush);
-        let original = directory.reader().cached_runs();
-        assert_eq!(original.len(), 1);
+        let pending = Visibility::load(&index, &mut command).unwrap();
+        assert!(pending.deleted_ctids().eq([2]));
         if index.need_wal() {
-            let warm = directory.reader().cached_runs();
-            assert!(Arc::ptr_eq(&original[0], &warm[0]));
+            let warm = Visibility::load(&index, &mut command).unwrap();
+            assert!(Arc::ptr_eq(&pending.runs[0], &warm.runs[0]));
+        }
+        directory.retire(1, pg_sys::GetCurrentFullTransactionId(), 0);
+        let local = Visibility::load(&index, &mut command).unwrap();
+        assert!(local.deleted_ctids().eq([1, 2]));
+        command.curcid = 0;
+        assert!(
+            Visibility::load(&index, &mut command)
+                .unwrap()
+                .deleted_ctids()
+                .eq([2])
+        );
+        command.curcid = 1;
+        directory.maintain(XmaxMaintenance::Flush);
+        let original = Visibility::load(&index, &mut command).unwrap();
+        assert_eq!(original.runs.len(), 2);
+        if index.need_wal() {
+            let warm = Visibility::load(&index, &mut command).unwrap();
+            assert!(Arc::ptr_eq(&original.runs[1], &warm.runs[1]));
         }
 
         directory.retire_committed(&[(3, 0)]);
