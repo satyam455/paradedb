@@ -408,6 +408,18 @@ impl PgSearchRelation {
     }
 
     pub fn report_snapshot_too_old(&self) -> ! {
+        let current = unsafe { pg_sys::GetTopFullTransactionIdIfAny().value };
+        let (detail, hint) = if current != 0 && current == MetaPage::open(self).build_xid() {
+            (
+                "This transaction created or rebuilt the index.",
+                "Run the search after the top-level transaction commits. Releasing a savepoint is not enough.",
+            )
+        } else {
+            (
+                "The index build may have skipped row versions visible to this snapshot.",
+                "Retry in a new transaction that can see the index build.",
+            )
+        };
         ErrorReport::new(
             PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
             format!(
@@ -416,8 +428,8 @@ impl PgSearchRelation {
             ),
             function_name!(),
         )
-        .set_detail("The index build may have skipped row versions visible to this snapshot.")
-        .set_hint("Retry in a new transaction that can see the index build.")
+        .set_detail(detail)
+        .set_hint(hint)
         .report(PgLogLevel::ERROR);
         unreachable!()
     }

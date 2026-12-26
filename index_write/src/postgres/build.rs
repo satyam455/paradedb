@@ -154,6 +154,12 @@ pub extern "C-unwind" fn ambuild(
         .unwrap_or_else(|e| panic!("{e}"));
     if !is_concurrent && build.scanned_rows() && index_relation.mvcc_aware() {
         MetaPage::open(&index_relation).record_build_xid();
+        if unsafe { pg_sys::IsTransactionBlock() } {
+            warning!(
+                "index \"{}\" cannot be searched until the top-level transaction commits",
+                index_relation.name()
+            );
+        }
     }
     let heap_tuples = build.reltuples();
 
