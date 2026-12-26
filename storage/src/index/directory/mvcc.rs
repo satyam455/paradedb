@@ -445,6 +445,9 @@ struct NewFile {
     checkpoint: SharedCheckpoint,
 }
 
+/// With independent MVCC enabled, one PostgreSQL index contains two Tantivy-backed LSMs.
+/// `Search` stores searchable documents. `Xmax` records which transaction deleted each
+/// row so queries can tell whether the deletion is visible to their snapshot.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum IndexKind {
     Search,
