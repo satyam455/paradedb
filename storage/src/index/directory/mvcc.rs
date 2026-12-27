@@ -1105,7 +1105,7 @@ impl Directory for MVCCDirectory {
                 && (self.indexrel.is_create_index()
                     || matches!(*self.mvcc_style, MvccSatisfies::Mergeable))
                 && self.indexrel.options().remote_storage()
-                && XmaxDirectory::open(&self.indexrel).is_some())
+                && self.indexrel.mvcc_aware())
             .then(BuildDirectory::new)
         });
         if let Some(staging) = staging
