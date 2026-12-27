@@ -164,10 +164,7 @@ impl MVCCDirectory {
         previous: &IndexMeta,
     ) -> tantivy::Result<bool> {
         let index = self.indexrel();
-        if !index.is_create_index()
-            || meta.segments.is_empty()
-            || XmaxDirectory::open(index).is_none()
-        {
+        if !index.is_create_index() || meta.segments.is_empty() || !index.mvcc_aware() {
             return Ok(false);
         }
         let old: HashSet<_> = previous.segments.iter().map(SegmentMeta::id).collect();
@@ -471,7 +468,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let index = PgSearchRelation::open(oid);
-        if XmaxDirectory::open(&index).is_none() {
+        if !index.mvcc_aware() {
             XmaxDirectory::create(&index);
         }
         let mut merger = SearchIndexMerger::open(&index, MvccSatisfies::Mergeable).unwrap();

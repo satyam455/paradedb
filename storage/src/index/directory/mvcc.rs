@@ -38,7 +38,6 @@ use crate::postgres::storage::block::{
 use crate::postgres::storage::buffer::{BufferManager, PinnedBuffer};
 use crate::postgres::storage::metadata::MetaPage;
 use crate::postgres::storage::mutable_cache::{self, MutableCacheKey};
-use crate::postgres::storage::xmax_directory::XmaxDirectory;
 use crate::postgres::storage::{LinkedItemList, MAX_BUFFERS_TO_EXTEND_BY};
 use crate::postgres::utils::ActiveSnapshotGuard;
 use common::dst;
@@ -1595,7 +1594,7 @@ fn index_memory_segment(
         mvcc_style,
         MvccSatisfies::Mergeable | MvccSatisfies::VacuumMerge { .. }
     );
-    let skip_dead = flushing && XmaxDirectory::open(indexrel).is_some();
+    let skip_dead = flushing && indexrel.mvcc_aware();
     let mut skipped_docs = 0;
     let mut toast_retry_ctids = Vec::new();
     let mut per_row_context = pgrx::PgMemoryContexts::new("pg_search mutable materialization");

@@ -29,6 +29,7 @@ use crate::postgres::catalog::{OidExt, is_paradedb_am_name, lookup_relam};
 use crate::postgres::index::is_partitioned_index;
 use crate::postgres::options::BM25IndexOptions;
 use crate::postgres::storage::metadata::MetaPage;
+use crate::postgres::storage::xmax_directory::XmaxDirectory;
 use crate::postgres::utils::FieldSource;
 use crate::schema::SearchIndexSchema;
 use pgrx::pg_sys::WalLevel::WAL_LEVEL_REPLICA;
@@ -81,6 +82,8 @@ pub enum Returnable {
 pub struct AmCache {
     pub promotion: PromotionState,
     pub(crate) build_xid: Option<u64>,
+    /// Zero until checked. InvalidBlockNumber means the index has no xmax directory.
+    pub(crate) visibility_root: pg_sys::BlockNumber,
     pub returnable: Returnable,
 }
 
@@ -340,6 +343,11 @@ impl PgSearchRelation {
     /// be touched by callers.
     pub fn is_live(&self) -> bool {
         unsafe { (*(*self.as_ptr()).rd_index).indislive }
+    }
+
+    /// A ParadeDB index tracks its own visibility if it has an xmax directory.
+    pub fn mvcc_aware(&self) -> bool {
+        XmaxDirectory::open(self).is_some()
     }
 
     /// Returns true when Postgres considers this index safe to inspect as a

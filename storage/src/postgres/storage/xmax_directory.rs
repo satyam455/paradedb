@@ -21,7 +21,7 @@ use crate::index::directory::utils::SegmentUpdate;
 use crate::index::mvcc::{IndexKind, MVCCDirectory, MvccSatisfies};
 use crate::index::writer::index::PendingSegment;
 use crate::postgres::heap::HeapFetchState;
-use crate::postgres::rel::PgSearchRelation;
+use crate::postgres::rel::{AmCache, PgSearchRelation};
 use crate::postgres::storage::LinkedItemList;
 use crate::postgres::storage::block::{
     CTID_MAP_EXT, LinkedList, PgItem, SegmentMetaEntry, SegmentMetaEntryContent,
@@ -172,13 +172,20 @@ impl<'a> XmaxDirectory<'a> {
         let segments = LinkedItemList::<SegmentMetaEntry>::create_with_fsm(index);
         let root = segments.get_header_blockno();
         MetaPage::open(index).set_visibility_root(root);
+        unsafe { (*AmCache::get(index.as_ptr())).visibility_root = root };
         Self { index, root }
     }
 
     /// Open the directory if this index tracks its own deletions.
     pub fn open(index: &'a PgSearchRelation) -> Option<Self> {
-        let root = MetaPage::open(index).visibility_root()?;
-        Some(Self { index, root })
+        let mut root = unsafe { (*AmCache::get(index.as_ptr())).visibility_root };
+        if root == 0 {
+            root = MetaPage::open(index)
+                .visibility_root()
+                .unwrap_or(pg_sys::InvalidBlockNumber);
+            unsafe { (*AmCache::get(index.as_ptr())).visibility_root = root };
+        }
+        (root != pg_sys::InvalidBlockNumber).then_some(Self { index, root })
     }
 
     /// Lock the list of segments for reading so their pages cannot be reused while we copy them.
@@ -1421,8 +1428,9 @@ mod tests {
         )?;
         let oid = Spi::get_one::<pg_sys::Oid>("SELECT 'mvcc_queue_idx'::regclass::oid")?.unwrap();
         let index = PgSearchRelation::with_lock(oid, pg_sys::RowExclusiveLock as _);
-        assert!(XmaxDirectory::open(&index).is_none());
+        assert!(!index.mvcc_aware());
         let directory = XmaxDirectory::create(&index);
+        assert!(index.mvcc_aware());
         let snapshot = pg_sys::GetActiveSnapshot();
         let count = (PENDING_PER_PAGE * XLOG_FPI_BATCH_SIZE * 2 + 1) as u64;
         let deletes: Vec<_> = (1..=count).rev().map(|i| ((i << 16) | 1, 0)).collect();

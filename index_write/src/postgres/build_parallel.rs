@@ -38,7 +38,6 @@ use crate::postgres::heap::{ExpressionState, HeapDocFetcher, HeapFetchState, Pre
 use crate::postgres::locks::Spinlock;
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::buffer::BufferManager;
-use crate::postgres::storage::xmax_directory::XmaxDirectory;
 use crate::postgres::tuplesort::Int8Sorter;
 use crate::postgres::utils::{
     collect_composites_for_unpacking, get_field_value, row_to_search_document,
@@ -776,7 +775,6 @@ impl PartitionSpill {
 
 /// Internal state used by each parallel build worker
 struct WorkerBuildState<'a> {
-    live_only: bool,
     writer: Option<SerialIndexWriter>,
     categorized_fields: Vec<(SearchField, CategorizedFieldData)>,
     rule_check: Option<RuleCheck>,
@@ -891,7 +889,6 @@ impl<'a> WorkerBuildState<'a> {
             .transpose()?;
 
         Ok(Self {
-            live_only: XmaxDirectory::open(indexrel).is_some(),
             writer: Some(writer),
             categorized_fields,
             rule_check,
@@ -1364,8 +1361,8 @@ unsafe extern "C-unwind" fn build_callback(
     check_for_interrupts();
 
     let build_state = &mut *state.cast::<WorkerBuildState>();
-    if build_state.live_only && !tuple_is_alive {
-        // Even a build that skips every row needs a snapshot check.
+    if !tuple_is_alive && build_state.indexrel.mvcc_aware() {
+        // Only older snapshots need this row. Count it so even an empty build excludes them.
         build_state.status.add_scanned(1);
         return;
     }
