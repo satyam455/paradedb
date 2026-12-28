@@ -170,13 +170,15 @@ unsafe extern "C-unwind" fn relation_toast_am(_rel: Relation) -> pg_sys::Oid {
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
-    use super::{ValidationScan, VisibilityHooks};
+    use super::mutations::paradedb_dispatch;
+    use super::{ValidationScan, VisibilityHooks, heap};
     use crate::postgres::catalog::OidExt;
     use crate::postgres::rel::PgSearchRelation;
     use pgrx::itemptr::item_pointer_get_both;
     use pgrx::pg_sys::{self, CommandId, FullTransactionId, ItemPointerData, Oid};
     use pgrx::{Spi, pg_extern, pg_test};
     use std::cell::{Cell, RefCell};
+    use std::ptr;
 
     pub(super) static HOOKS: VisibilityHooks = VisibilityHooks {
         participates: observing,
@@ -187,7 +189,6 @@ mod tests {
     };
 
     thread_local! {
-        pub(super) static DISCOVERIES: Cell<usize> = const { Cell::new(0) };
         static TARGET: Cell<Oid> = const { Cell::new(pg_sys::InvalidOid) };
         static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
@@ -257,7 +258,10 @@ mod tests {
 
     #[pg_test]
     fn heap_skips_untracked_writes() {
-        DISCOVERIES.set(0);
+        let uses_heap = |oid| {
+            let table = PgSearchRelation::open(oid);
+            unsafe { ptr::eq(paradedb_dispatch(table.as_ptr()), heap()) }
+        };
         Spi::run(
             "CREATE TABLE untracked (id int) USING paradedb_heap;
              INSERT INTO untracked VALUES (1), (2);
@@ -268,16 +272,23 @@ mod tests {
              DELETE FROM local_only;",
         )
         .unwrap();
-        assert_eq!(DISCOVERIES.take(), 0);
+        let (table, temp) = Spi::get_two::<Oid, Oid>(
+            "SELECT 'untracked'::regclass::oid, 'local_only'::regclass::oid",
+        )
+        .unwrap();
+        let table = table.unwrap();
+        assert!(uses_heap(table));
+        assert!(uses_heap(temp.unwrap()));
 
+        Spi::run("ALTER TABLE untracked ADD PRIMARY KEY (id)").unwrap();
+        assert!(!uses_heap(table));
         Spi::run(
-            "ALTER TABLE untracked ADD PRIMARY KEY (id);
-             INSERT INTO untracked VALUES (1), (2) ON CONFLICT DO NOTHING;
+            "INSERT INTO untracked VALUES (1), (2) ON CONFLICT DO NOTHING;
              UPDATE untracked SET id = id + 2;
              DELETE FROM untracked;",
         )
         .unwrap();
-        assert_eq!(DISCOVERIES.take(), 1);
+        assert!(uses_heap(table));
     }
 
     #[pg_test]

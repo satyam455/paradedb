@@ -18,8 +18,6 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(any(test, feature = "pg_test"))]
-use super::tests::DISCOVERIES;
 use super::{HOOKS, VisibilityHooks, heap};
 use crate::postgres::heap::HeapBufferPin;
 use crate::postgres::rel::PgSearchRelation;
@@ -52,6 +50,8 @@ pub(super) unsafe extern "C-unwind" fn invalidate(_arg: Datum, _relid: Oid) {
     RELCACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
+// Remember which ParadeDB index tracks visibility on this paradedb_heap table,
+// or that none do, so updates and deletes can skip repeated index lookups.
 struct Cache {
     epoch: u64,
     index: Oid,
@@ -84,7 +84,7 @@ impl Cache {
 
 #[pg_guard]
 #[unsafe(no_mangle)]
-unsafe extern "C-unwind" fn paradedb_dispatch(rel: Relation) -> *const TableAmRoutine {
+pub(super) unsafe extern "C-unwind" fn paradedb_dispatch(rel: Relation) -> *const TableAmRoutine {
     static TRACKED: OnceLock<TableAmRoutine> = OnceLock::new();
     let class = (*rel).rd_rel;
     if (*class).relhasindex
@@ -137,9 +137,6 @@ impl Participants {
     }
 
     unsafe fn discover(rel: Relation, hooks: &VisibilityHooks) -> Vec<PgSearchRelation> {
-        #[cfg(any(test, feature = "pg_test"))]
-        DISCOVERIES.with(|count| count.set(count.get() + 1));
-
         PgSearchRelation::from_pg(rel)
             .paradedb_indices(pg_sys::RowExclusiveLock as _)
             .filter(|index| hooks.tracks(index))
