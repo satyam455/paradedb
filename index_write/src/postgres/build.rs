@@ -26,10 +26,12 @@ use crate::postgres::build_parallel::build_index;
 use crate::postgres::build_partitioning::{
     check_fast_dims, normalized_dims, partition_vector_field,
 };
+use crate::postgres::catalog::OidExt;
 use crate::postgres::options::BM25IndexOptions;
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::custom_rmgr;
 use crate::postgres::storage::metadata::MetaPage;
+use crate::postgres::storage::xmax_directory::XmaxDirectory;
 use crate::postgres::utils::{ExtractedFieldAttribute, extract_field_attributes};
 use crate::schema::{MIN_QUANTIZATION_DIMENSIONS, SearchFieldConfig, SearchFieldType};
 use anyhow::Result;
@@ -131,6 +133,12 @@ pub extern "C-unwind" fn ambuild(
 
     unsafe {
         build_empty(&index_relation);
+        let heap = &*heap_relation.rd_rel;
+        if heap.relpersistence as u8 == pg_sys::RELPERSISTENCE_PERMANENT
+            && heap.relam.is_paradedb_heap()
+        {
+            XmaxDirectory::create(&index_relation);
+        }
     }
 
     // ensure we only allow one ParadeDB index on this relation, accounting for a REINDEX

@@ -19,6 +19,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
+use self::visibility::VisibleRoots;
 use crate::postgres::catalog::OidExt;
 use crate::postgres::rel::PgSearchRelation;
 use pgrx::pg_sys::{
@@ -29,11 +30,12 @@ use pgrx::pg_sys::{
 use pgrx::{PgBox, PgMemoryContexts, pg_extern, pg_guard};
 
 mod mutations;
+mod visibility;
 
 #[cfg(any(test, feature = "pg_test"))]
 const HOOKS: Option<&VisibilityHooks> = Some(&tests::HOOKS);
 #[cfg(not(any(test, feature = "pg_test")))]
-const HOOKS: Option<&VisibilityHooks> = None;
+const HOOKS: Option<&VisibilityHooks> = Some(&visibility::HOOKS);
 
 // The table AM tells each participating index when an indexed row is retired.
 // New rows already reach the index through aminsert.
@@ -60,6 +62,7 @@ impl VisibilityHooks {
 struct ValidationScan {
     index: PgSearchRelation,
     snapshot: Snapshot,
+    roots: VisibleRoots,
 }
 
 #[pg_guard]
@@ -75,6 +78,7 @@ unsafe extern "C-unwind" fn paradedb_begin_validation(
     let scan = ValidationScan {
         index: PgSearchRelation::from_pg(index),
         snapshot,
+        roots: VisibleRoots::new(),
     };
     if !hooks.tracks(&scan.index) {
         return ptr::null_mut();
@@ -171,7 +175,7 @@ unsafe extern "C-unwind" fn relation_toast_am(_rel: Relation) -> pg_sys::Oid {
 #[pgrx::pg_schema]
 mod tests {
     use super::mutations::paradedb_dispatch;
-    use super::{ValidationScan, VisibilityHooks, heap};
+    use super::{ValidationScan, VisibilityHooks, heap, visibility};
     use crate::postgres::catalog::OidExt;
     use crate::postgres::rel::PgSearchRelation;
     use pgrx::itemptr::item_pointer_get_both;
@@ -181,7 +185,7 @@ mod tests {
     use std::ptr;
 
     pub(super) static HOOKS: VisibilityHooks = VisibilityHooks {
-        participates: observing,
+        participates: visibility::HOOKS.participates,
         retired,
         before_vacuum,
         validate,
@@ -195,9 +199,7 @@ mod tests {
 
     #[pg_extern(schema = "pdb")]
     fn test_heap_events(target: Oid) -> Vec<String> {
-        if TARGET.replace(target) != target && target != pg_sys::InvalidOid {
-            unsafe { pg_sys::CacheInvalidateRelcacheByRelid(target) };
-        }
+        TARGET.set(target);
         EVENTS.take()
     }
 
@@ -211,6 +213,7 @@ mod tests {
         xid: FullTransactionId,
         cid: CommandId,
     ) {
+        (visibility::HOOKS.retired)(index, tid, xid, cid);
         if observing(index) {
             assert_eq!(xid.value, unsafe {
                 pg_sys::GetCurrentFullTransactionId().value
@@ -224,12 +227,14 @@ mod tests {
     }
 
     fn before_vacuum(index: &PgSearchRelation) {
+        (visibility::HOOKS.before_vacuum)(index);
         if observing(index) {
             EVENTS.with_borrow_mut(|events| events.push("before vacuum".into()));
         }
     }
 
     fn validate(scan: &mut ValidationScan, root: ItemPointerData, missing: bool) {
+        (visibility::HOOKS.validate)(scan, root, missing);
         if !observing(&scan.index) {
             return;
         }
@@ -239,6 +244,7 @@ mod tests {
     }
 
     unsafe fn validation_complete(scan: &ValidationScan) {
+        (visibility::HOOKS.validation_complete)(scan);
         if observing(&scan.index) {
             EVENTS.with_borrow_mut(|events| events.push("validated".into()));
         }
