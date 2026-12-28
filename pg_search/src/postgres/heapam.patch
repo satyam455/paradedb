@@ -103,31 +103,7 @@
 
  		CHECK_FOR_INTERRUPTS();
 
-@@ -721,14 +725,22 @@ heapam_index_validate_scan(Relation heapRelation,
- 					in_index[ItemPointerGetOffsetNumber(indexcursor) - 1] = true;
- 			}
-
-+			/* [ParadeDB] PG15 has no copy argument. */
- 			tuplesort_empty = !tuplesort_getdatum(state->tuplesort, true,
--												  false, &ts_val, &ts_isnull,
-+#if PG_VERSION_NUM >= 160000
-+												  false,
-+#endif
-+												  &ts_val, &ts_isnull,
- 												  NULL);
- 			Assert(tuplesort_empty || !ts_isnull);
- 			if (!tuplesort_empty)
- 			{
- 				itemptr_decode(&decoded, DatumGetInt64(ts_val));
- 				indexcursor = &decoded;
-+#if PG_VERSION_NUM < 160000 && !defined(USE_FLOAT8_BYVAL)
-+				/* [ParadeDB] Free the by-reference copy returned by PG15. */
-+				pfree(DatumGetPointer(ts_val));
-+#endif
- 			}
- 			else
- 			{
-@@ -741,14 +753,15 @@ heapam_index_validate_scan(Relation heapRelation,
+@@ -741,14 +745,15 @@ heapam_index_validate_scan(Relation heapRelation,
  		 * If the tuplesort has overshot *and* we didn't see a match earlier,
  		 * then this tuple is missing from the index, so insert it.
  		 */
@@ -148,7 +124,7 @@
 
  			/*
  			 * In a partial index, discard tuples that don't satisfy the
-@@ -760,6 +773,12 @@ heapam_index_validate_scan(Relation heapRelation,
+@@ -760,6 +765,12 @@ heapam_index_validate_scan(Relation heapRelation,
  					continue;
  			}
 
@@ -161,7 +137,7 @@
  			/*
  			 * For the current heap tuple, extract all the attributes we use
  			 * in this index, and note which are null.  This also performs
-@@ -803,6 +822,10 @@ heapam_index_validate_scan(Relation heapRelation,
+@@ -803,6 +814,10 @@ heapam_index_validate_scan(Relation heapRelation,
  		}
  	}
 

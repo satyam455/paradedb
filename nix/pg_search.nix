@@ -22,10 +22,9 @@ let
   cargoPackages = (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
   linderaVersion = (builtins.head (builtins.filter (p: p.name == "lindera") cargoPackages)).version;
 
-  # Keep this pin in sync with pg_search/build.rs.
+  heapamPins = builtins.fromJSON (builtins.readFile ../pg_search/src/postgres/heapam.json);
   heapamSource = fetchurl {
-    url = "https://raw.githubusercontent.com/postgres/postgres/f5c41f6681c910b3f69951bf6fb97c6d74605d25/src/backend/access/heap/heapam_handler.c";
-    hash = "sha256-/WCh+NVTDOXDP9prdBI8PCLow7nKZFWg5dR6o5J5eh4=";
+    inherit (heapamPins.${lib.versions.major postgresql.version}) url sha256;
   };
 
   # Lindera keys its dictionary cache by crate and dictionary format version.

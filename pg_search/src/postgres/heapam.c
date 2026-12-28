@@ -1,11 +1,8 @@
 /*
- * Built from PostgreSQL 18.7 (REL_18_7), lines 1171-2024 of
- * https://github.com/postgres/postgres/blob/f5c41f6681c910b3f69951bf6fb97c6d74605d25/src/backend/access/heap/heapam_handler.c#L1171-L2024
- * The same functions appear verbatim in 16.16, 17.12 and 19.0.
- * Only the tuplesort_getdatum API and result ownership differ in 15.20.
- *
- * build.rs verifies the pinned download and applies heapam.patch in OUT_DIR
- * for slot scans, PG15 support and validation hooks.
+ * The index build and validation scans below are copied from PostgreSQL's
+ * heapam_handler.c. heapam.json pins the source and line range for each major.
+ * build.rs verifies the checksum and applies heapam.patch for slot scans and
+ * validation callbacks before compiling the generated include.
  */
 
 /*

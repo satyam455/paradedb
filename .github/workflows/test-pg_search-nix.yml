@@ -8,6 +8,8 @@ on:
     paths:
       - ".github/workflows/test-pg_search-nix.yml"
       - "nix/**"
+      - "pg_search/build.rs"
+      - "pg_search/src/postgres/heapam.*"
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "flake.lock"
