@@ -281,6 +281,32 @@ mod tests {
     }
 
     #[pg_test]
+    fn heap_skips_unrelated_index_locks() {
+        Spi::run(
+            "CREATE TABLE mixed (id int PRIMARY KEY, body text) USING paradedb_heap;
+             CREATE INDEX mixed_search ON mixed USING paradedb (id, body);",
+        )
+        .unwrap();
+        let (table, primary) =
+            Spi::get_two::<Oid, Oid>("SELECT 'mixed'::regclass::oid, 'mixed_pkey'::regclass::oid")
+                .unwrap();
+        let table = PgSearchRelation::open(table.unwrap());
+        let mode = pg_sys::RowExclusiveLock as _;
+        let mut indexes = table.paradedb_indices(mode);
+        let index = indexes.next().unwrap();
+        assert_eq!(index.name(), "mixed_search");
+        assert!(indexes.next().is_none());
+        unsafe {
+            assert!(pg_sys::CheckRelationOidLockedByMe(index.oid(), mode, false));
+            assert!(!pg_sys::CheckRelationOidLockedByMe(
+                primary.unwrap(),
+                mode,
+                false
+            ));
+        }
+    }
+
+    #[pg_test]
     fn heap_index_readiness() {
         Spi::run(
             "CREATE TABLE readiness (id int PRIMARY KEY, body text) USING paradedb_heap;

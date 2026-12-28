@@ -25,7 +25,7 @@ use crate::index::synonym_index::{
     is_synonym_index_relation, refuse_synonym_rule_columns, register_rule_tokenizer,
     validate_synonym_index,
 };
-use crate::postgres::catalog::{OidExt, is_paradedb_am_name};
+use crate::postgres::catalog::{OidExt, is_paradedb_am_name, lookup_relam};
 use crate::postgres::index::is_partitioned_index;
 use crate::postgres::options::BM25IndexOptions;
 use crate::postgres::storage::metadata::MetaPage;
@@ -507,15 +507,35 @@ impl PgSearchRelation {
         &self,
         lockmode: pg_sys::LOCKMODE,
     ) -> impl Iterator<Item = PgSearchRelation> + use<> {
-        // SAFETY: we know self.as_ptr() is a valid pointer as we created it
+        self.collect_indices(|oid| Some(Self::with_lock(oid, lockmode)))
+            .into_iter()
+    }
+
+    /// Check the access method before taking a lock. A concurrent drop can
+    /// remove the index between the catalog lookup and the open.
+    pub fn paradedb_indices(
+        &self,
+        lockmode: pg_sys::LOCKMODE,
+    ) -> impl Iterator<Item = PgSearchRelation> + use<> {
+        self.collect_indices(|oid| {
+            if !lookup_relam(oid)?.is_paradedb_am() {
+                return None;
+            }
+            Self::try_open(oid, lockmode)
+        })
+        .into_iter()
+    }
+
+    fn collect_indices(&self, open: impl FnMut(pg_sys::Oid) -> Option<Self>) -> Vec<Self> {
         let list =
             unsafe { PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(self.as_ptr())) };
-
-        list.iter_oid()
+        let indexes = list
+            .iter_oid()
             .filter(|oid| *oid != pg_sys::InvalidOid)
-            .map(|oid| PgSearchRelation::with_lock(oid, lockmode))
-            .collect::<Vec<_>>()
-            .into_iter()
+            .filter_map(open)
+            .collect::<Vec<_>>();
+        unsafe { pg_sys::list_free(list.into_pg()) };
+        indexes
     }
 
     /// True when this index must not serve queries: its taint page carries the flag that a

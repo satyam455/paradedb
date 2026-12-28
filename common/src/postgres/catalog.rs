@@ -326,6 +326,14 @@ pub fn lookup_opfamily_name(opfamily_oid: pg_sys::Oid) -> Option<String> {
     }
 }
 
+/// Read the access method without opening the relation. It may have been dropped.
+pub fn lookup_relam(relid: pg_sys::Oid) -> Option<pg_sys::Oid> {
+    unsafe {
+        SysCacheEntry::search1(pg_sys::SysCacheIdentifier::RELOID, relid.into_datum()?)?
+            .attr(pg_sys::Anum_pg_class_relam)
+    }
+}
+
 /// `pg_class.reltuples` for `relid`, the planner's row count. `None` when the relation
 /// has never been counted (stored as -1) or no longer exists. The syscache answers, so
 /// the relation is not opened or locked.
