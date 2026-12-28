@@ -29,8 +29,6 @@ use pgrx::pg_sys::{
 use pgrx::{PgBox, PgMemoryContexts, pg_extern, pg_guard};
 
 mod mutations;
-#[cfg(any(test, feature = "pg_test"))]
-mod tests;
 
 #[cfg(any(test, feature = "pg_test"))]
 const HOOKS: Option<&VisibilityHooks> = Some(&tests::HOOKS);
@@ -167,4 +165,160 @@ fn paradedb_heap_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<TableAmRout
 
 unsafe extern "C-unwind" fn relation_toast_am(_rel: Relation) -> pg_sys::Oid {
     pg_sys::HEAP_TABLE_AM_OID
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod tests {
+    use super::{ValidationScan, VisibilityHooks};
+    use crate::postgres::catalog::OidExt;
+    use crate::postgres::rel::PgSearchRelation;
+    use pgrx::itemptr::item_pointer_get_both;
+    use pgrx::pg_sys::{self, CommandId, FullTransactionId, ItemPointerData, Oid};
+    use pgrx::{Spi, pg_extern, pg_test};
+    use std::cell::{Cell, RefCell};
+
+    pub(super) static HOOKS: VisibilityHooks = VisibilityHooks {
+        participates: observing,
+        retired,
+        before_vacuum,
+        validate,
+        validation_complete,
+    };
+
+    thread_local! {
+        pub(super) static DISCOVERIES: Cell<usize> = const { Cell::new(0) };
+        static TARGET: Cell<Oid> = const { Cell::new(pg_sys::InvalidOid) };
+        static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[pg_extern(schema = "pdb")]
+    fn test_heap_events(target: Oid) -> Vec<String> {
+        if TARGET.replace(target) != target && target != pg_sys::InvalidOid {
+            unsafe { pg_sys::CacheInvalidateRelcacheByRelid(target) };
+        }
+        EVENTS.take()
+    }
+
+    fn observing(index: &PgSearchRelation) -> bool {
+        index.rel_oid() == Some(TARGET.get())
+    }
+
+    fn retired(
+        index: &PgSearchRelation,
+        tid: ItemPointerData,
+        xid: FullTransactionId,
+        cid: CommandId,
+    ) {
+        if observing(index) {
+            assert_eq!(xid.value, unsafe {
+                pg_sys::GetCurrentFullTransactionId().value
+            });
+            assert_ne!(cid, pg_sys::InvalidCommandId);
+            let name = index.name();
+            let (block, offset) = item_pointer_get_both(tid);
+            EVENTS
+                .with_borrow_mut(|events| events.push(format!("{name} retire ({block},{offset})")));
+        }
+    }
+
+    fn before_vacuum(index: &PgSearchRelation) {
+        if observing(index) {
+            EVENTS.with_borrow_mut(|events| events.push("before vacuum".into()));
+        }
+    }
+
+    fn validate(scan: &mut ValidationScan, root: ItemPointerData, missing: bool) {
+        if !observing(&scan.index) {
+            return;
+        }
+        let (block, offset) = item_pointer_get_both(root);
+        let status = if missing { "missing" } else { "present" };
+        EVENTS.with_borrow_mut(|events| events.push(format!("{status} ({block},{offset})")));
+    }
+
+    unsafe fn validation_complete(scan: &ValidationScan) {
+        if observing(&scan.index) {
+            EVENTS.with_borrow_mut(|events| events.push("validated".into()));
+        }
+    }
+
+    #[pg_test]
+    fn heap_access_method_oid() {
+        let oid = Spi::get_one::<pg_sys::Oid>(
+            "SELECT oid FROM pg_am WHERE amhandler = 'pdb.paradedb_heap_handler'::regproc",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(oid.is_paradedb_heap());
+        assert!(!pg_sys::HEAP_TABLE_AM_OID.is_paradedb_heap());
+        assert!(!pg_sys::InvalidOid.is_paradedb_heap());
+    }
+
+    #[pg_test]
+    fn heap_skips_untracked_writes() {
+        DISCOVERIES.set(0);
+        Spi::run(
+            "CREATE TABLE untracked (id int) USING paradedb_heap;
+             INSERT INTO untracked VALUES (1), (2);
+             UPDATE untracked SET id = id + 1;
+             DELETE FROM untracked;
+             CREATE TEMP TABLE local_only (id int PRIMARY KEY) USING paradedb_heap;
+             INSERT INTO local_only VALUES (1);
+             DELETE FROM local_only;",
+        )
+        .unwrap();
+        assert_eq!(DISCOVERIES.take(), 0);
+
+        Spi::run(
+            "ALTER TABLE untracked ADD PRIMARY KEY (id);
+             INSERT INTO untracked VALUES (1), (2) ON CONFLICT DO NOTHING;
+             UPDATE untracked SET id = id + 2;
+             DELETE FROM untracked;",
+        )
+        .unwrap();
+        assert_eq!(DISCOVERIES.take(), 1);
+    }
+
+    #[pg_test]
+    fn heap_index_readiness() {
+        Spi::run(
+            "CREATE TABLE readiness (id int PRIMARY KEY, body text) USING paradedb_heap;
+             CREATE INDEX ready_idx ON readiness USING paradedb (id, body);
+             INSERT INTO readiness VALUES (1, 'building'), (2, 'validating'), (3, 'dropping');
+             SELECT pdb.test_heap_events('readiness'::regclass);
+             UPDATE pg_index SET indisvalid = false, indisready = false
+               WHERE indexrelid = 'ready_idx'::regclass;
+             DELETE FROM readiness WHERE id = 1;
+             UPDATE pg_index SET indisready = true WHERE indexrelid = 'ready_idx'::regclass;
+             DELETE FROM readiness WHERE id = 2;
+             UPDATE pg_index SET indisready = false, indislive = false
+               WHERE indexrelid = 'ready_idx'::regclass;
+             DELETE FROM readiness;",
+        )
+        .unwrap();
+        assert_eq!(EVENTS.take(), ["ready_idx retire (0,2)"]);
+    }
+
+    #[pg_test]
+    fn heap_mutation_events() {
+        Spi::run(
+            "CREATE TABLE changes (id int PRIMARY KEY, body text, extra int) USING paradedb_heap;
+             SELECT pdb.test_heap_events('changes'::regclass);
+             INSERT INTO changes VALUES (1, 'first');
+             CREATE INDEX search_changes ON changes USING paradedb (id, body);
+             UPDATE changes SET extra = 1;
+             UPDATE changes SET body = 'second';
+             UPDATE changes SET extra = 2;
+             DELETE FROM changes;
+             INSERT INTO changes VALUES (2, 'next') ON CONFLICT DO NOTHING;
+             DROP INDEX search_changes;
+             DELETE FROM changes;",
+        )
+        .unwrap();
+        assert_eq!(
+            EVENTS.take(),
+            ["search_changes retire (0,1)", "search_changes retire (0,3)",]
+        );
+    }
 }
