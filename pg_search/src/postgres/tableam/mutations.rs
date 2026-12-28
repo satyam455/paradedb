@@ -182,7 +182,16 @@ unsafe fn root_offset(page: Page, off: OffsetNumber) -> OffsetNumber {
     roots[usize::from(off - 1)]
 }
 
-// Keep the pin through the write, but release the content lock before calling heap.
+// After HOT updates, the heap row may be at (0,3) while the index still
+// points to (0,1). A delete or non-HOT update must retire the document
+// at (0,1), the root of the HOT chain.
+//
+// We release the shared lock after finding the root so the heap can write
+// to the page. We keep the page pinned through the write and callback so
+// pruning can't invalidate the mapping before we use it.
+//
+// The pin disappears on a crash. PostgreSQL replays the writes from WAL,
+// and the transaction's commit status tells us whether the delete took effect.
 unsafe fn pin_root(
     rel: Relation,
     tid: ItemPointer,
