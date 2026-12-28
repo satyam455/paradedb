@@ -54,9 +54,9 @@
 #include "utils/tuplesort.h"
 
 /* [ParadeDB] Implemented in tableam.rs. */
-extern bool paradedb_tracks_index(Relation index);
-extern void paradedb_validate_root(Relation index, ItemPointer root, Snapshot snapshot, bool missing);
-extern void paradedb_validation_complete(Relation index, Snapshot snapshot);
+extern void *paradedb_begin_validation(Relation index, Snapshot snapshot, MemoryContext context);
+extern void paradedb_validate_root(void *validation, ItemPointer root, bool missing);
+extern void paradedb_validation_complete(const void *validation);
 
 static BlockNumber heapam_scan_get_blocks_done(HeapScanDesc hscan);
 

@@ -15,17 +15,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-use super::VisibilityHooks;
+use super::{ValidationScan, VisibilityHooks};
 use crate::postgres::rel::PgSearchRelation;
 use pgrx::itemptr::item_pointer_get_both;
 use pgrx::pg_extern;
-use pgrx::pg_sys::{
-    self, CommandId, FullTransactionId, ItemPointer, ItemPointerData, Oid, Relation, Snapshot,
-};
+use pgrx::pg_sys::{self, CommandId, FullTransactionId, ItemPointerData, Oid};
 use std::cell::{Cell, RefCell};
 
 pub(super) static HOOKS: VisibilityHooks = VisibilityHooks {
-    participates: |index| unsafe { observing(index.as_ptr()) },
+    participates: observing,
     retired,
     before_vacuum,
     validate,
@@ -46,17 +44,12 @@ fn test_heap_events(target: Oid) -> Vec<String> {
     EVENTS.take()
 }
 
-unsafe fn observing(index: Relation) -> bool {
-    TARGET.get() == (*(*index).rd_index).indrelid
+fn observing(index: &PgSearchRelation) -> bool {
+    index.rel_oid() == Some(TARGET.get())
 }
 
-pub(super) fn retired(
-    index: &PgSearchRelation,
-    tid: ItemPointerData,
-    xid: FullTransactionId,
-    cid: CommandId,
-) {
-    if unsafe { observing(index.as_ptr()) } {
+fn retired(index: &PgSearchRelation, tid: ItemPointerData, xid: FullTransactionId, cid: CommandId) {
+    if observing(index) {
         assert_eq!(xid.value, unsafe {
             pg_sys::GetCurrentFullTransactionId().value
         });
@@ -67,29 +60,23 @@ pub(super) fn retired(
     }
 }
 
-pub(super) fn before_vacuum(index: &PgSearchRelation) {
-    if unsafe { observing(index.as_ptr()) } {
+fn before_vacuum(index: &PgSearchRelation) {
+    if observing(index) {
         EVENTS.with_borrow_mut(|events| events.push("before vacuum".into()));
     }
 }
 
-pub(super) unsafe fn validate(
-    index: Relation,
-    root: ItemPointer,
-    snapshot: Snapshot,
-    missing: bool,
-) {
-    if !observing(index) {
+fn validate(scan: &mut ValidationScan, root: ItemPointerData, missing: bool) {
+    if !observing(&scan.index) {
         return;
     }
-    assert!(!snapshot.is_null());
-    let (block, offset) = item_pointer_get_both(*root);
+    let (block, offset) = item_pointer_get_both(root);
     let status = if missing { "missing" } else { "present" };
     EVENTS.with_borrow_mut(|events| events.push(format!("{status} ({block},{offset})")));
 }
 
-pub(super) unsafe fn validation_complete(index: Relation, _snapshot: Snapshot) {
-    if observing(index) {
+unsafe fn validation_complete(scan: &ValidationScan) {
+    if observing(&scan.index) {
         EVENTS.with_borrow_mut(|events| events.push("validated".into()));
     }
 }

@@ -23,10 +23,10 @@ use crate::postgres::catalog::OidExt;
 use crate::postgres::rel::PgSearchRelation;
 use pgrx::pg_sys::{
     self, BlockNumber, CommandId, Datum, FullTransactionId, IndexBuildCallback, IndexInfo,
-    ItemPointer, ItemPointerData, Relation, Snapshot, TableAmRoutine, TableScanDesc,
+    ItemPointer, ItemPointerData, MemoryContext, Relation, Snapshot, TableAmRoutine, TableScanDesc,
     ValidateIndexState,
 };
-use pgrx::{PgBox, pg_extern, pg_guard};
+use pgrx::{PgBox, PgMemoryContexts, pg_extern, pg_guard};
 
 mod mutations;
 #[cfg(any(test, feature = "pg_test"))]
@@ -43,8 +43,8 @@ struct VisibilityHooks {
     participates: fn(&PgSearchRelation) -> bool,
     retired: fn(&PgSearchRelation, ItemPointerData, FullTransactionId, CommandId),
     before_vacuum: fn(&PgSearchRelation),
-    validate: unsafe fn(Relation, ItemPointer, Snapshot, bool),
-    validation_complete: unsafe fn(Relation, Snapshot),
+    validate: fn(&mut ValidationScan, ItemPointerData, bool),
+    validation_complete: unsafe fn(&ValidationScan),
 }
 
 impl VisibilityHooks {
@@ -59,30 +59,51 @@ impl VisibilityHooks {
     }
 }
 
+struct ValidationScan {
+    index: PgSearchRelation,
+    snapshot: Snapshot,
+}
+
 #[pg_guard]
 #[unsafe(no_mangle)]
-unsafe extern "C-unwind" fn paradedb_tracks_index(index: Relation) -> bool {
-    HOOKS.is_some_and(|hooks| hooks.tracks(&PgSearchRelation::from_pg(index)))
+unsafe extern "C-unwind" fn paradedb_begin_validation(
+    index: Relation,
+    snapshot: Snapshot,
+    context: MemoryContext,
+) -> *mut ValidationScan {
+    let Some(hooks) = HOOKS else {
+        return ptr::null_mut();
+    };
+    let scan = ValidationScan {
+        index: PgSearchRelation::from_pg(index),
+        snapshot,
+    };
+    if !hooks.tracks(&scan.index) {
+        return ptr::null_mut();
+    }
+
+    // The executor frees this scan's state on completion or error.
+    PgMemoryContexts::For(context).leak_and_drop_on_delete(scan)
 }
 
 #[pg_guard]
 #[unsafe(no_mangle)]
 unsafe extern "C-unwind" fn paradedb_validate_root(
-    index: Relation,
+    scan: *mut ValidationScan,
     root: ItemPointer,
-    snapshot: Snapshot,
     missing: bool,
 ) {
     if let Some(hooks) = HOOKS {
-        (hooks.validate)(index, root, snapshot, missing);
+        (hooks.validate)(&mut *scan, *root, missing);
     }
 }
 
 #[pg_guard]
 #[unsafe(no_mangle)]
-unsafe extern "C-unwind" fn paradedb_validation_complete(index: Relation, snapshot: Snapshot) {
+unsafe extern "C-unwind" fn paradedb_validation_complete(scan: *const ValidationScan) {
     if let Some(hooks) = HOOKS {
-        (hooks.validation_complete)(index, snapshot);
+        debug_assert!(!(*scan).snapshot.is_null());
+        (hooks.validation_complete)(&*scan);
     }
 }
 

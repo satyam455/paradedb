@@ -66,18 +66,18 @@
  	Datum		values[INDEX_MAX_KEYS];
  	bool		isnull[INDEX_MAX_KEYS];
  	ExprState  *predicate;
-@@ -593,6 +592,8 @@ heapam_index_validate_scan(Relation heapRelation,
+@@ -593,6 +592,7 @@ heapam_index_validate_scan(Relation heapRelation,
  	OffsetNumber root_offsets[MaxHeapTuplesPerPage];
  	bool		in_index[MaxHeapTuplesPerPage];
  	BlockNumber previous_blkno = InvalidBlockNumber;
-+	/* [ParadeDB] Look up participation once per validation scan. */
-+	bool		tracking = paradedb_tracks_index(indexRelation);
++	void	   *validation;		/* [ParadeDB] NULL for native validation */
 
  	/* state variables for the merge */
  	ItemPointer indexcursor = NULL;
-@@ -610,8 +611,8 @@ heapam_index_validate_scan(Relation heapRelation,
+@@ -610,8 +610,9 @@ heapam_index_validate_scan(Relation heapRelation,
  	 */
  	estate = CreateExecutorState();
++	validation = paradedb_begin_validation(indexRelation, snapshot, estate->es_query_cxt);
  	econtext = GetPerTupleExprContext(estate);
 -	slot = MakeSingleTupleTableSlot(RelationGetDescr(heapRelation),
 -									&TTSOpsHeapTuple);
@@ -138,7 +138,7 @@
 +		missing = (tuplesort_empty ||
 +				   ItemPointerCompare(indexcursor, &rootTuple) > 0) &&
 +			!in_index[root_offnum - 1];
-+		if (missing || tracking)
++		if (missing || validation)
  		{
  			MemoryContextReset(econtext->ecxt_per_tuple_memory);
 
@@ -153,8 +153,8 @@
  			}
 
 +			/* [ParadeDB] Report membership without reinserting existing entries. */
-+			if (tracking)
-+				paradedb_validate_root(indexRelation, &rootTuple, snapshot, missing);
++			if (validation)
++				paradedb_validate_root(validation, &rootTuple, missing);
 +			if (!missing)
 +				continue;
 +
@@ -166,8 +166,8 @@
  	}
 
 +	/* [ParadeDB] Signal successful completion even for an empty index. */
-+	if (tracking)
-+		paradedb_validation_complete(indexRelation, snapshot);
++	if (validation)
++		paradedb_validation_complete(validation);
 +
  	table_endscan(scan);
 
