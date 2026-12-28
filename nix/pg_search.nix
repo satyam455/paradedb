@@ -22,6 +22,12 @@ let
   cargoPackages = (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
   linderaVersion = (builtins.head (builtins.filter (p: p.name == "lindera") cargoPackages)).version;
 
+  # Keep this pin in sync with pg_search/build.rs.
+  heapamSource = fetchurl {
+    url = "https://raw.githubusercontent.com/postgres/postgres/f5c41f6681c910b3f69951bf6fb97c6d74605d25/src/backend/access/heap/heapam_handler.c";
+    hash = "sha256-/WCh+NVTDOXDP9prdBI8PCLow7nKZFWg5dR6o5J5eh4=";
+  };
+
   # Lindera keys its dictionary cache by crate and dictionary format version.
   linderaCacheKey = "${linderaVersion}-fmt3";
 
@@ -78,9 +84,10 @@ buildPgrxExtension (finalAttrs: {
     exec ${cargo-pgrx}/bin/cargo-pgrx "$@"
   '';
 
-  # Build from the pinned source archives staged below so Lindera can run
-  # inside the Nix sandbox without network access.
+  # Stage the build inputs before Cargo runs in the offline sandbox.
   preConfigure = ''
+    export PG_SEARCH_HEAPAM_SOURCE=${heapamSource}
+
     export LINDERA_BUILD_DICTIONARY_FROM_SOURCE=1
     export LINDERA_BUILD_DICTIONARY_CACHE_DIR=$TMPDIR/lindera-cache
     mkdir -p $LINDERA_BUILD_DICTIONARY_CACHE_DIR/${linderaCacheKey}

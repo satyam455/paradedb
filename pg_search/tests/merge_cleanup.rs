@@ -364,6 +364,83 @@ fn assert_vacuum_error(actor: Actor) {
 }
 
 #[test]
+fn index_mvcc_concurrent_build() {
+    let _schedule = SCHEDULE.lock().unwrap_or_else(|error| error.into_inner());
+    let (mut writer, mut builder) = (connect(), connect());
+    let gate: i32 = writer
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let pid: i32 = builder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    writer.batch_execute(&format!(
+        "CREATE EXTENSION IF NOT EXISTS pg_search;
+         DROP TABLE IF EXISTS mvcc_build;
+         CREATE TABLE mvcc_build(id int PRIMARY KEY, body text) USING paradedb_heap;
+         INSERT INTO mvcc_build VALUES (1,'alpha'), (2,'beta');
+         CREATE OR REPLACE FUNCTION mvcc_pause(k int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$
+         BEGIN
+             IF k = 1 THEN PERFORM pg_advisory_xact_lock({gate}::bigint); END IF;
+             RETURN true;
+         END $$;
+         SELECT pg_advisory_lock({gate}::bigint)"
+    )).unwrap();
+    // Events belong to the backend that runs the build and are drained on read.
+    let events = |client: &mut Client| {
+        client
+            .query_one("SELECT pdb.test_heap_events('mvcc_build'::regclass)", &[])
+            .unwrap()
+            .get::<_, Vec<String>>(0)
+    };
+    assert!(events(&mut builder).is_empty());
+    let build = spawn(move || {
+        builder
+            .batch_execute(
+                "CREATE INDEX CONCURRENTLY mvcc_build_idx ON mvcc_build USING paradedb(id,body)
+                 WHERE mvcc_pause(id)",
+            )
+            .unwrap();
+        builder
+    });
+    wait_until("initial concurrent build scan", || {
+        build.is_finished()
+            || writer
+                .query_one(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                    &[&pid],
+                )
+                .unwrap()
+                .get(0)
+    });
+    if build.is_finished() {
+        build.join().unwrap();
+        panic!("the build did not pause");
+    }
+    // The scan has a snapshot, but the index isn't ready to receive writes yet.
+    writer
+        .batch_execute(
+            "DELETE FROM mvcc_build WHERE id=2; INSERT INTO mvcc_build VALUES (3,'gamma')",
+        )
+        .unwrap();
+    writer
+        .batch_execute("SELECT pg_advisory_unlock(pg_backend_pid()::bigint)")
+        .unwrap();
+    let mut builder = build.join().unwrap();
+    assert_eq!(
+        events(&mut builder),
+        ["present (0,1)", "missing (0,3)", "validated"]
+    );
+
+    builder.batch_execute("VACUUM mvcc_build").unwrap();
+    assert_eq!(events(&mut builder), ["before vacuum"]);
+    writer
+        .batch_execute("DROP TABLE mvcc_build; DROP FUNCTION mvcc_pause(int)")
+        .unwrap();
+}
+
+#[test]
 fn merger_error_and_termination_release_vacuum_barriers() {
     let _schedule = SCHEDULE.lock().unwrap_or_else(|error| error.into_inner());
     for terminate in [false, true] {
