@@ -39,6 +39,7 @@ use pgrx::check_for_interrupts;
 use pgrx::pg_sys::{self, BlockNumber};
 use tantivy::SegmentReader;
 use tantivy::index::SegmentId;
+use tantivy::query::Weight;
 use tantivy::{DocAddress, DocId, Order, SegmentOrdinal};
 use tantivy_common::TinySet;
 
@@ -588,8 +589,18 @@ impl VisibilityChecker {
     }
 
     /// Exact count of Tantivy-live documents visible in an independent segment.
-    pub fn index_visible_count(&mut self, ord: SegmentOrdinal) -> Option<u32> {
-        self.index_filter(ord).map(|filter| filter.visible_count())
+    pub fn index_visible_count(
+        &mut self,
+        ord: SegmentOrdinal,
+        predicate: Option<&dyn Weight>,
+    ) -> tantivy::Result<Option<u32>> {
+        let Some(filter) = self.index_filter(ord) else {
+            return Ok(None);
+        };
+        Ok(Some(match predicate {
+            Some(weight) => filter.count_matches(weight)?,
+            None => filter.visible_count(),
+        }))
     }
 
     fn filter_index_docs(

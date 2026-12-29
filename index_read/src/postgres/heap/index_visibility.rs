@@ -11,7 +11,8 @@ use pgrx::check_for_interrupts;
 use pgrx::pg_sys::Snapshot;
 use storage::index::xmin::{DEAD, XminReader};
 use tantivy::fastfield::Column;
-use tantivy::{DocId, DocIdBitmap, SegmentOrdinal, SegmentReader};
+use tantivy::query::{AllScorer, BitSetDocSet, Exclude, ExclusionSet, Intersection, Weight};
+use tantivy::{DocId, DocIdBitmap, DocSet, SegmentOrdinal, SegmentReader, TERMINATED};
 use tantivy_common::{BitSet, TinySet};
 
 use crate::aggregate::COLLECTOR_BATCH_SIZE;
@@ -144,6 +145,43 @@ impl SegmentFilter {
         }
     }
 
+    pub(super) fn count_matches(&mut self, weight: &dyn Weight) -> tantivy::Result<u32> {
+        if self.all_visible() {
+            return weight.count(&self.segment);
+        }
+        let mut matches = weight.scorer(&self.segment, 1.0)?;
+        if matches.doc() == TERMINATED {
+            return Ok(0);
+        }
+        if matches.is::<AllScorer>() {
+            return Ok(self.visible_count());
+        }
+
+        // Follow Tantivy's choice of bitmap or document collection. Range scorers
+        // can have a fixed size hint even when very few documents actually match.
+        if matches.has_fast_bitset() {
+            let max_doc = self.segment.max_doc();
+            let mut bits = BitSet::with_max_value_and_full(max_doc);
+            if let Some(alive) = self.segment.alive_bitset() {
+                bits.intersect_update(alive.bitset());
+            }
+            self.visit_hidden(|doc| bits.remove(doc));
+            let mut visible = BitSetDocSet::from(bits);
+            return Ok(Intersection::with_two_sets(
+                matches.as_mut() as &mut dyn DocSet,
+                &mut visible,
+                max_doc,
+            )
+            .count_including_deleted());
+        }
+
+        let hidden = HiddenDocs {
+            filter: self,
+            probes: 0,
+        };
+        Ok(Exclude::new(matches, hidden).count_including_deleted())
+    }
+
     pub(super) fn visible_count(&self) -> u32 {
         let mut count = self.segment.num_docs();
         if let Some(hidden) = &self.hidden {
@@ -211,5 +249,22 @@ impl SegmentFilter {
                 }
             }
         }
+    }
+}
+
+/// Counting directly skips the collector, so we must check physical deletes too.
+struct HiddenDocs<'a> {
+    filter: &'a mut SegmentFilter,
+    probes: usize,
+}
+
+impl ExclusionSet for HiddenDocs<'_> {
+    fn contains(&mut self, doc: DocId) -> bool {
+        self.probes += 1;
+        if self.probes.is_multiple_of(COLLECTOR_BATCH_SIZE) {
+            check_for_interrupts();
+            self.filter.prepare_batch(COLLECTOR_BATCH_SIZE);
+        }
+        self.filter.segment.is_deleted(doc) || !self.filter.visible(doc)
     }
 }

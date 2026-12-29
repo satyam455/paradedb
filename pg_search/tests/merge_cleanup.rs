@@ -557,6 +557,18 @@ fn index_mvcc_repeatable_read() {
         .unwrap();
     assert_mvcc_count(&mut reader, rows, true);
     assert_mvcc_count(&mut writer, current, true);
+    for (client, alpha, beta) in [
+        (&mut reader, rows, 0),
+        (&mut writer, rows / 2, batches * rows),
+    ] {
+        for (term, expected) in [("alpha", alpha), ("beta", beta)] {
+            let sql = format!("SELECT count(*) FROM mvcc_snapshot WHERE body ||| '{term}'");
+            assert_eq!(
+                client.query_one(&sql, &[]).unwrap().get::<_, i64>(0),
+                expected
+            );
+        }
+    }
     reader.batch_execute("COMMIT").unwrap();
     writer
         .batch_execute("VACUUM (INDEX_CLEANUP ON) mvcc_snapshot")

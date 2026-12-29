@@ -34,7 +34,7 @@ use crate::postgres::heap::VisibilityChecker;
 use super::interrupt_collector::InterruptableCollector;
 use super::mvcc_collector::MVCCFilterCollector;
 
-/// Uses query counts for fully visible segments of a bare COUNT(*).
+/// Count directly in Tantivy when the segment can resolve visibility without the heap.
 pub struct CountAllCollector {
     inner: InterruptableCollector<MVCCFilterCollector<DistributedAggregationCollector>>,
     checker: Arc<Mutex<VisibilityChecker>>,
@@ -100,16 +100,17 @@ impl Collector for CountAllCollector {
         // Computing `weight.count(segment)` first would skip the visibility-map check on segments
         // with 0 matching documents, but would walk the segment's postings twice whenever the
         // segment is not all-visible and falls through to `self.inner.collect_segment`.
-        let index_count = if self.matches_all {
-            self.checker.lock().index_visible_count(ord)
-        } else {
-            None
-        };
+        let index_count = self
+            .checker
+            .lock()
+            .index_visible_count(ord, (!self.matches_all).then_some(weight))?;
         if index_count.is_some()
             || VisibilityChecker::for_segment_arc(&self.checker, ord)?.is_none()
         {
-            let doc_count = if self.matches_all {
-                index_count.unwrap_or_else(|| segment.num_docs())
+            let doc_count = if let Some(count) = index_count {
+                count
+            } else if self.matches_all {
+                segment.num_docs()
             } else {
                 weight.count(segment)?
             };
