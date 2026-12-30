@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798600390463,
+  "lastUpdate": 1798600422253,
   "repoUrl": "https://github.com/paradedb/paradedb",
   "entries": {
     "pg_search single-server.toml Performance - TPS": [
@@ -578590,6 +578590,59 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17819299999-tps"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ming",
+            "username": "rebasedming",
+            "email": "ming.ying.nyc@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "44a8a59f57067702a91f521a13d77c54c8a65e7c",
+          "message": "docs: Remove the redundant Advanced Query Functions page (#8252)\n\n## What\n\nRemove the Advanced Query Functions page and its sidebar entry.\n\n## Why\n\nThe SQL Function Reference already explains how query builders work with\n`@@@` and lists their signatures. The Regex page covers the example.\n\n## How\n\nPoint all three internal links and both the current and legacy URLs\ndirectly to the Query Builders section of the SQL Function Reference.\n\n## Tests\n\n- `mint validate` passed.\n- `mint broken-links` found no broken links.\n- `git diff --check` and the repository's pre-commit checks passed.",
+          "timestamp": "2026-12-30T02:46:09Z",
+          "url": "https://github.com/paradedb/paradedb/commit/44a8a59f57067702a91f521a13d77c54c8a65e7c"
+        },
+        "date": 1798600419335,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "Replicated Deletes - Publisher - tps",
+            "value": 3877.769573540652,
+            "unit": "median tps",
+            "extra": "avg tps: 3834.5908846003986, max tps: 4772.236654261238, count: 58895"
+          },
+          {
+            "name": "Replicated Inserts - Publisher - tps",
+            "value": 4527.632137645802,
+            "unit": "median tps",
+            "extra": "avg tps: 4496.287346611944, max tps: 5914.183282458037, count: 58895"
+          },
+          {
+            "name": "Replicated Updates - Publisher - tps",
+            "value": 507.06009464984163,
+            "unit": "median tps",
+            "extra": "avg tps: 663.7374680267299, max tps: 2986.6760346047586, count: 58895"
+          },
+          {
+            "name": "Subscriber Top K Base Scan - SubscriberA - tps",
+            "value": 15.747737495074862,
+            "unit": "median tps",
+            "extra": "avg tps: 35.77669475240719, max tps: 694.0985940000729, count: 58895"
+          },
+          {
+            "name": "Subscriber Top K Base Scan - SubscriberB - tps",
+            "value": 13.806806833317623,
+            "unit": "median tps",
+            "extra": "avg tps: 34.47740925653554, max tps: 679.3666303228746, count: 58895"
+          }
+        ],
+        "publication_id": "18204924657-tps"
       }
     ],
     "pg_search logical-replication-multi-subscriber.toml Performance - Other Metrics": [
@@ -597118,6 +597171,107 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17819299999-other"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ming",
+            "username": "rebasedming",
+            "email": "ming.ying.nyc@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "44a8a59f57067702a91f521a13d77c54c8a65e7c",
+          "message": "docs: Remove the redundant Advanced Query Functions page (#8252)\n\n## What\n\nRemove the Advanced Query Functions page and its sidebar entry.\n\n## Why\n\nThe SQL Function Reference already explains how query builders work with\n`@@@` and lists their signatures. The Regex page covers the example.\n\n## How\n\nPoint all three internal links and both the current and legacy URLs\ndirectly to the Query Builders section of the SQL Function Reference.\n\n## Tests\n\n- `mint validate` passed.\n- `mint broken-links` found no broken links.\n- `git diff --check` and the repository's pre-commit checks passed.",
+          "timestamp": "2026-12-30T02:46:09Z",
+          "url": "https://github.com/paradedb/paradedb/commit/44a8a59f57067702a91f521a13d77c54c8a65e7c"
+        },
+        "date": 1798600422142,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Replicated Deletes - Publisher - cpu",
+            "value": 4.562738,
+            "unit": "median cpu",
+            "extra": "avg cpu: 4.264812127223681, max cpu: 4.628737, count: 58895"
+          },
+          {
+            "name": "Replicated Deletes - Publisher - mem",
+            "value": 23.203125,
+            "unit": "median mem",
+            "extra": "avg mem: 23.20751682018847, max mem: 23.265625, count: 58895"
+          },
+          {
+            "name": "Replicated Inserts - Publisher - cpu",
+            "value": 4.5649076,
+            "unit": "median cpu",
+            "extra": "avg cpu: 4.2547616737915295, max cpu: 4.6220512, count: 58895"
+          },
+          {
+            "name": "Replicated Inserts - Publisher - mem",
+            "value": 22.640625,
+            "unit": "median mem",
+            "extra": "avg mem: 22.614099775023348, max mem: 22.640625, count: 58895"
+          },
+          {
+            "name": "Replicated Updates - Publisher - cpu",
+            "value": 4.5714283,
+            "unit": "median cpu",
+            "extra": "avg cpu: 4.615954234352743, max cpu: 9.217475, count: 58895"
+          },
+          {
+            "name": "Replicated Updates - Publisher - mem",
+            "value": 24.36328125,
+            "unit": "median mem",
+            "extra": "avg mem: 24.34002886492911, max mem: 24.36328125, count: 58895"
+          },
+          {
+            "name": "Subscriber A Documents - SubscriberA - document_count",
+            "value": 10001,
+            "unit": "median document_count",
+            "extra": "avg document_count: 10000.781051023007, max document_count: 10002.0, count: 58895"
+          },
+          {
+            "name": "Subscriber B Documents - SubscriberB - document_count",
+            "value": 10001,
+            "unit": "median document_count",
+            "extra": "avg document_count: 10000.734476610918, max document_count: 10002.0, count: 58895"
+          },
+          {
+            "name": "Subscriber Lag - Publisher - subscriber_count",
+            "value": 2,
+            "unit": "median subscriber_count",
+            "extra": "avg subscriber_count: 2.0, max subscriber_count: 2.0, count: 58895"
+          },
+          {
+            "name": "Subscriber Top K Base Scan - SubscriberA - cpu",
+            "value": 18.479307,
+            "unit": "median cpu",
+            "extra": "avg cpu: 17.793602906044327, max cpu: 32.276657, count: 58895"
+          },
+          {
+            "name": "Subscriber Top K Base Scan - SubscriberA - mem",
+            "value": 97.8828125,
+            "unit": "median mem",
+            "extra": "avg mem: 96.06133333156465, max mem: 177.88671875, count: 58895"
+          },
+          {
+            "name": "Subscriber Top K Base Scan - SubscriberB - cpu",
+            "value": 22.450888,
+            "unit": "median cpu",
+            "extra": "avg cpu: 18.893158066814728, max cpu: 34.824665, count: 58895"
+          },
+          {
+            "name": "Subscriber Top K Base Scan - SubscriberB - mem",
+            "value": 91.68359375,
+            "unit": "median mem",
+            "extra": "avg mem: 95.90735949571271, max mem: 177.6875, count: 58895"
+          }
+        ],
+        "publication_id": "18204924657-other"
       }
     ]
   }
