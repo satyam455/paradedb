@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798600512036,
+  "lastUpdate": 1798600546132,
   "repoUrl": "https://github.com/paradedb/paradedb",
   "entries": {
     "pg_search single-server.toml Performance - TPS": [
@@ -114410,6 +114410,53 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17821141446-tps"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ming",
+            "username": "rebasedming",
+            "email": "ming.ying.nyc@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "44a8a59f57067702a91f521a13d77c54c8a65e7c",
+          "message": "docs: Remove the redundant Advanced Query Functions page (#8252)\n\n## What\n\nRemove the Advanced Query Functions page and its sidebar entry.\n\n## Why\n\nThe SQL Function Reference already explains how query builders work with\n`@@@` and lists their signatures. The Regex page covers the example.\n\n## How\n\nPoint all three internal links and both the current and legacy URLs\ndirectly to the Query Builders section of the SQL Function Reference.\n\n## Tests\n\n- `mint validate` passed.\n- `mint broken-links` found no broken links.\n- `git diff --check` and the repository's pre-commit checks passed.",
+          "timestamp": "2026-12-30T02:46:09Z",
+          "url": "https://github.com/paradedb/paradedb/commit/44a8a59f57067702a91f521a13d77c54c8a65e7c"
+        },
+        "date": 1798600543068,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "Bulk Update - Primary - tps",
+            "value": 1630.7754953093427,
+            "unit": "median tps",
+            "extra": "avg tps: 1635.9941527213784, max tps: 1816.1951524653155, count: 59234"
+          },
+          {
+            "name": "Postgres Seq Scan + Sort Fallback - Primary - tps",
+            "value": 7.034149948165502,
+            "unit": "median tps",
+            "extra": "avg tps: 7.095807813081296, max tps: 7.681323308659878, count: 59234"
+          },
+          {
+            "name": "Single Insert - Primary - tps",
+            "value": 1772.0208445886183,
+            "unit": "median tps",
+            "extra": "avg tps: 1766.7643874882044, max tps: 1777.7576556537888, count: 59234"
+          },
+          {
+            "name": "Single Update - Primary - tps",
+            "value": 2604.26895162638,
+            "unit": "median tps",
+            "extra": "avg tps: 2544.403708844327, max tps: 2794.4994111985434, count: 59234"
+          }
+        ],
+        "publication_id": "18207580066-tps"
       }
     ],
     "pg_search wide-table.toml Performance - Other Metrics": [
@@ -162510,6 +162557,107 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17821141446-other"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ming",
+            "username": "rebasedming",
+            "email": "ming.ying.nyc@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "44a8a59f57067702a91f521a13d77c54c8a65e7c",
+          "message": "docs: Remove the redundant Advanced Query Functions page (#8252)\n\n## What\n\nRemove the Advanced Query Functions page and its sidebar entry.\n\n## Why\n\nThe SQL Function Reference already explains how query builders work with\n`@@@` and lists their signatures. The Regex page covers the example.\n\n## How\n\nPoint all three internal links and both the current and legacy URLs\ndirectly to the Query Builders section of the SQL Function Reference.\n\n## Tests\n\n- `mint validate` passed.\n- `mint broken-links` found no broken links.\n- `git diff --check` and the repository's pre-commit checks passed.",
+          "timestamp": "2026-12-30T02:46:09Z",
+          "url": "https://github.com/paradedb/paradedb/commit/44a8a59f57067702a91f521a13d77c54c8a65e7c"
+        },
+        "date": 1798600546000,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Background Merger - Primary - background_merging",
+            "value": 0,
+            "unit": "median background_merging",
+            "extra": "avg background_merging: 0.00045581929297363, max background_merging: 1.0, count: 59234"
+          },
+          {
+            "name": "Background Merger - Primary - cpu",
+            "value": 4.5933013,
+            "unit": "median cpu",
+            "extra": "avg cpu: 4.444702276329581, max cpu: 9.825998, count: 59234"
+          },
+          {
+            "name": "Background Merger - Primary - mem",
+            "value": 32.28515625,
+            "unit": "median mem",
+            "extra": "avg mem: 32.26108711846237, max mem: 32.28515625, count: 59234"
+          },
+          {
+            "name": "Bulk Update - Primary - cpu",
+            "value": 4.6065254,
+            "unit": "median cpu",
+            "extra": "avg cpu: 4.6810902604650915, max cpu: 9.80092, count: 59234"
+          },
+          {
+            "name": "Bulk Update - Primary - mem",
+            "value": 45.71875,
+            "unit": "median mem",
+            "extra": "avg mem: 45.71213705916366, max mem: 45.72265625, count: 59234"
+          },
+          {
+            "name": "Monitor Index Size - Primary - block_count",
+            "value": 45054,
+            "unit": "median block_count",
+            "extra": "avg block_count: 44814.10669547895, max block_count: 45054.0, count: 59234"
+          },
+          {
+            "name": "Monitor Index Size - Primary - segment_count",
+            "value": 13,
+            "unit": "median segment_count",
+            "extra": "avg segment_count: 13.386703582402, max segment_count: 20.0, count: 59234"
+          },
+          {
+            "name": "Postgres Seq Scan + Sort Fallback - Primary - cpu",
+            "value": 23.233301,
+            "unit": "median cpu",
+            "extra": "avg cpu: 22.744237771136426, max cpu: 33.61681, count: 59234"
+          },
+          {
+            "name": "Postgres Seq Scan + Sort Fallback - Primary - mem",
+            "value": 40.890625,
+            "unit": "median mem",
+            "extra": "avg mem: 40.8612468134855, max mem: 40.890625, count: 59234"
+          },
+          {
+            "name": "Single Insert - Primary - cpu",
+            "value": 4.6043167,
+            "unit": "median cpu",
+            "extra": "avg cpu: 4.474622480197339, max cpu: 9.619239, count: 59234"
+          },
+          {
+            "name": "Single Insert - Primary - mem",
+            "value": 43.546875,
+            "unit": "median mem",
+            "extra": "avg mem: 43.49614848524496, max mem: 43.546875, count: 59234"
+          },
+          {
+            "name": "Single Update - Primary - cpu",
+            "value": 4.597701,
+            "unit": "median cpu",
+            "extra": "avg cpu: 4.499253572471975, max cpu: 9.8209715, count: 59234"
+          },
+          {
+            "name": "Single Update - Primary - mem",
+            "value": 45.65625,
+            "unit": "median mem",
+            "extra": "avg mem: 45.64777144460952, max mem: 45.65625, count: 59234"
+          }
+        ],
+        "publication_id": "18207580066-other"
       }
     ],
     "pg_search background-merge.toml Performance - TPS": [
