@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798623952358,
+  "lastUpdate": 1798633055033,
   "repoUrl": "https://github.com/paradedb/paradedb",
   "entries": {
     "benchmarker hn-ci (QPS)": [
@@ -135252,6 +135252,299 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17848410717-latency"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Moe",
+            "username": "mdashti",
+            "email": "mdashti@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d12d0438cff5ea9173f2dda50edd3f412aa6894f",
+          "message": "fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227)\n\n# Ticket(s) Closed\n\n- N/A. Follow-up to #7915, #7916 and #7917.\n\n## What\n\nThis PR adds a `HINT` to the warning when Top K, Join Scan or Aggregate\nScan can't run a query. An `ORDER BY` expression that isn't indexed gets\nthe index change. A text sort key with an unsupported collation gets the\n`COLLATE` to use. Most other queries get a link to request the feature.\n\n```\nWARNING:  ... Reason: ORDER BY expression upper(name) is not a sortable field of index \"items_idx\". ...\nHINT:  Recreate index \"items_idx\" and add (upper(name)::pdb.literal('alias=sort_key')) to its columns.\n\nWARNING:  JoinScan not used: DISTINCT ON is not supported (tables: i, s)\nHINT:  To request support for this query, open a GitHub issue with your SQL and index definition at ...\n```\n\n## Why\n\nThe warnings read like permanent limits, but most of them show what\nisn't supported yet.\n\n## How\n\n- The feature request is the default `HINT`, also when we aren't sure\nthat the query can be supported.\n- There is no feature request when the message already gives the fix,\nsuch as a missing `LIMIT` or a column that isn't in the index, or links\nto an issue.\n- Some messages gave the wrong reason. For example, a `LEFT JOIN`\ncondition on an unindexed column said that outer-join predicates are not\nsupported. It now says that the condition needs columnar fields.\n- Top K can't sort by `CASE` or `COALESCE`, even if they are indexed, so\nits `HINT` asks for the feature. Join Scan can, so its `HINT` shows the\nindex change.\n- The Top K docs had an old limit of 3 `ORDER BY` columns.\n\n## Tests\n\nNew `feature_request_hints` test. It recreates the indexes from the\n`HINT`s and checks the plans and the rows. It also checks that there is\nno feature request when an index change is enough.",
+          "timestamp": "2026-12-30T07:14:04Z",
+          "url": "https://github.com/paradedb/paradedb/commit/d12d0438cff5ea9173f2dda50edd3f412aa6894f"
+        },
+        "date": 1798633050693,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "paradedb (range_0.1pct@r90) p50 latency",
+            "value": 28.02,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_0.1pct@r90) p95 latency",
+            "value": 33.885,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_0.1pct@r90) p99 latency",
+            "value": 44.928,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_0.1pct@r95) p50 latency",
+            "value": 31.555,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_0.1pct@r95) p95 latency",
+            "value": 38.168,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_0.1pct@r95) p99 latency",
+            "value": 43.134,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_0.1pct@r99) p50 latency",
+            "value": 47.204,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_0.1pct@r99) p95 latency",
+            "value": 55.244,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_0.1pct@r99) p99 latency",
+            "value": 61.07,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_10pct@r90) p50 latency",
+            "value": 11.68,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_10pct@r90) p95 latency",
+            "value": 15.833,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_10pct@r90) p99 latency",
+            "value": 16.995,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_10pct@r95) p50 latency",
+            "value": 18.659,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_10pct@r95) p95 latency",
+            "value": 24.12,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_10pct@r95) p99 latency",
+            "value": 26.923,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_10pct@r99) p50 latency",
+            "value": 63.343,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_10pct@r99) p95 latency",
+            "value": 92.047,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_10pct@r99) p99 latency",
+            "value": 132.499,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_1pct@r90) p50 latency",
+            "value": 34.219,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_1pct@r90) p95 latency",
+            "value": 52.609,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_1pct@r90) p99 latency",
+            "value": 56.507,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_1pct@r95) p50 latency",
+            "value": 53.408,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_1pct@r95) p95 latency",
+            "value": 74.373,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_1pct@r95) p99 latency",
+            "value": 86.508,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_1pct@r99) p50 latency",
+            "value": 245.079,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_1pct@r99) p95 latency",
+            "value": 346.731,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (range_1pct@r99) p99 latency",
+            "value": 374.404,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r90) p50 latency",
+            "value": 3.182,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r90) p95 latency",
+            "value": 3.214,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r90) p99 latency",
+            "value": 3.256,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r95) p50 latency",
+            "value": 3.192,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r95) p95 latency",
+            "value": 3.238,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r95) p99 latency",
+            "value": 3.276,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r99) p50 latency",
+            "value": 3.195,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r99) p95 latency",
+            "value": 3.23,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r99) p99 latency",
+            "value": 3.28,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r90) p50 latency",
+            "value": 11.088,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r90) p95 latency",
+            "value": 11.349,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r90) p99 latency",
+            "value": 12.387,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r95) p50 latency",
+            "value": 11.091,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r95) p95 latency",
+            "value": 11.348,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r95) p99 latency",
+            "value": 12.377,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r99) p50 latency",
+            "value": 11.184,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r99) p95 latency",
+            "value": 11.462,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r99) p99 latency",
+            "value": 12.503,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r90) p50 latency",
+            "value": 22.558,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r90) p95 latency",
+            "value": 25.131,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r90) p99 latency",
+            "value": 26.369,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r95) p50 latency",
+            "value": 33.092,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r95) p95 latency",
+            "value": 36.044,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r95) p99 latency",
+            "value": 37.164,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r99) p50 latency",
+            "value": 64.495,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r99) p95 latency",
+            "value": 67.388,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r99) p99 latency",
+            "value": 68.321,
+            "unit": "ms"
+          }
+        ],
+        "publication_id": "18238389458-latency"
       }
     ],
     "benchmarker hackernews-vector-28m-8cpu-32gb (throughput)": [
@@ -136045,6 +136338,119 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17848410717-throughput"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Moe",
+            "username": "mdashti",
+            "email": "mdashti@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d12d0438cff5ea9173f2dda50edd3f412aa6894f",
+          "message": "fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227)\n\n# Ticket(s) Closed\n\n- N/A. Follow-up to #7915, #7916 and #7917.\n\n## What\n\nThis PR adds a `HINT` to the warning when Top K, Join Scan or Aggregate\nScan can't run a query. An `ORDER BY` expression that isn't indexed gets\nthe index change. A text sort key with an unsupported collation gets the\n`COLLATE` to use. Most other queries get a link to request the feature.\n\n```\nWARNING:  ... Reason: ORDER BY expression upper(name) is not a sortable field of index \"items_idx\". ...\nHINT:  Recreate index \"items_idx\" and add (upper(name)::pdb.literal('alias=sort_key')) to its columns.\n\nWARNING:  JoinScan not used: DISTINCT ON is not supported (tables: i, s)\nHINT:  To request support for this query, open a GitHub issue with your SQL and index definition at ...\n```\n\n## Why\n\nThe warnings read like permanent limits, but most of them show what\nisn't supported yet.\n\n## How\n\n- The feature request is the default `HINT`, also when we aren't sure\nthat the query can be supported.\n- There is no feature request when the message already gives the fix,\nsuch as a missing `LIMIT` or a column that isn't in the index, or links\nto an issue.\n- Some messages gave the wrong reason. For example, a `LEFT JOIN`\ncondition on an unindexed column said that outer-join predicates are not\nsupported. It now says that the condition needs columnar fields.\n- Top K can't sort by `CASE` or `COALESCE`, even if they are indexed, so\nits `HINT` asks for the feature. Join Scan can, so its `HINT` shows the\nindex change.\n- The Top K docs had an old limit of 3 `ORDER BY` columns.\n\n## Tests\n\nNew `feature_request_hints` test. It recreates the indexes from the\n`HINT`s and checks the plans and the rows. It also checks that there is\nno feature request when an index change is enough.",
+          "timestamp": "2026-12-30T07:14:04Z",
+          "url": "https://github.com/paradedb/paradedb/commit/d12d0438cff5ea9173f2dda50edd3f412aa6894f"
+        },
+        "date": 1798633052317,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "paradedb (range_0.1pct@r90) QPS",
+            "value": 34.56226675875184,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (range_0.1pct@r95) QPS",
+            "value": 31.07988340816828,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (range_0.1pct@r99) QPS",
+            "value": 21.036077694968654,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (range_10pct@r90) QPS",
+            "value": 84.91241282996111,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (range_10pct@r95) QPS",
+            "value": 52.688812946788495,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (range_10pct@r99) QPS",
+            "value": 14.855788119392335,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (range_1pct@r90) QPS",
+            "value": 28.154162945681744,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (range_1pct@r95) QPS",
+            "value": 18.93510677895578,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (range_1pct@r99) QPS",
+            "value": 3.998908774337097,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r90) QPS",
+            "value": 311.2734033786339,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r95) QPS",
+            "value": 310.1848240111444,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (single_term_0.001pct@r99) QPS",
+            "value": 309.96400081963833,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r90) QPS",
+            "value": 89.53061308604569,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r95) QPS",
+            "value": 89.52522781290769,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (single_term_0.01pct@r99) QPS",
+            "value": 88.76222727284845,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r90) QPS",
+            "value": 44.94517021973103,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r95) QPS",
+            "value": 30.15972833778129,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (single_term_0.1pct@r99) QPS",
+            "value": 15.529510695811068,
+            "unit": "queries/s"
+          }
+        ],
+        "publication_id": "18238389458-throughput"
       }
     ],
     "benchmarker hackernews-vector-28m-8cpu-32gb (buffers)": [
@@ -136838,6 +137244,119 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17848410717-buffers"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Moe",
+            "username": "mdashti",
+            "email": "mdashti@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d12d0438cff5ea9173f2dda50edd3f412aa6894f",
+          "message": "fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227)\n\n# Ticket(s) Closed\n\n- N/A. Follow-up to #7915, #7916 and #7917.\n\n## What\n\nThis PR adds a `HINT` to the warning when Top K, Join Scan or Aggregate\nScan can't run a query. An `ORDER BY` expression that isn't indexed gets\nthe index change. A text sort key with an unsupported collation gets the\n`COLLATE` to use. Most other queries get a link to request the feature.\n\n```\nWARNING:  ... Reason: ORDER BY expression upper(name) is not a sortable field of index \"items_idx\". ...\nHINT:  Recreate index \"items_idx\" and add (upper(name)::pdb.literal('alias=sort_key')) to its columns.\n\nWARNING:  JoinScan not used: DISTINCT ON is not supported (tables: i, s)\nHINT:  To request support for this query, open a GitHub issue with your SQL and index definition at ...\n```\n\n## Why\n\nThe warnings read like permanent limits, but most of them show what\nisn't supported yet.\n\n## How\n\n- The feature request is the default `HINT`, also when we aren't sure\nthat the query can be supported.\n- There is no feature request when the message already gives the fix,\nsuch as a missing `LIMIT` or a column that isn't in the index, or links\nto an issue.\n- Some messages gave the wrong reason. For example, a `LEFT JOIN`\ncondition on an unindexed column said that outer-join predicates are not\nsupported. It now says that the condition needs columnar fields.\n- Top K can't sort by `CASE` or `COALESCE`, even if they are indexed, so\nits `HINT` asks for the feature. Join Scan can, so its `HINT` shows the\nindex change.\n- The Top K docs had an old limit of 3 `ORDER BY` columns.\n\n## Tests\n\nNew `feature_request_hints` test. It recreates the indexes from the\n`HINT`s and checks the plans and the rows. It also checks that there is\nno feature request when an index change is enough.",
+          "timestamp": "2026-12-30T07:14:04Z",
+          "url": "https://github.com/paradedb/paradedb/commit/d12d0438cff5ea9173f2dda50edd3f412aa6894f"
+        },
+        "date": 1798633053637,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "range_0.1pct@r90 shared hits/query",
+            "value": 19745.65,
+            "unit": "hits/query"
+          },
+          {
+            "name": "range_0.1pct@r95 shared hits/query",
+            "value": 23562.54,
+            "unit": "hits/query"
+          },
+          {
+            "name": "range_0.1pct@r99 shared hits/query",
+            "value": 35791.26,
+            "unit": "hits/query"
+          },
+          {
+            "name": "range_10pct@r90 shared hits/query",
+            "value": 6196.34,
+            "unit": "hits/query"
+          },
+          {
+            "name": "range_10pct@r95 shared hits/query",
+            "value": 9378.82,
+            "unit": "hits/query"
+          },
+          {
+            "name": "range_10pct@r99 shared hits/query",
+            "value": 24319.31,
+            "unit": "hits/query"
+          },
+          {
+            "name": "range_1pct@r90 shared hits/query",
+            "value": 30671.09,
+            "unit": "hits/query"
+          },
+          {
+            "name": "range_1pct@r95 shared hits/query",
+            "value": 41110.23,
+            "unit": "hits/query"
+          },
+          {
+            "name": "range_1pct@r99 shared hits/query",
+            "value": 66521.22,
+            "unit": "hits/query"
+          },
+          {
+            "name": "single_term_0.001pct@r90 shared hits/query",
+            "value": 1437.34,
+            "unit": "hits/query"
+          },
+          {
+            "name": "single_term_0.001pct@r95 shared hits/query",
+            "value": 1437.34,
+            "unit": "hits/query"
+          },
+          {
+            "name": "single_term_0.001pct@r99 shared hits/query",
+            "value": 1437.34,
+            "unit": "hits/query"
+          },
+          {
+            "name": "single_term_0.01pct@r90 shared hits/query",
+            "value": 8104.51,
+            "unit": "hits/query"
+          },
+          {
+            "name": "single_term_0.01pct@r95 shared hits/query",
+            "value": 8104.51,
+            "unit": "hits/query"
+          },
+          {
+            "name": "single_term_0.01pct@r99 shared hits/query",
+            "value": 8104.51,
+            "unit": "hits/query"
+          },
+          {
+            "name": "single_term_0.1pct@r90 shared hits/query",
+            "value": 10957.47,
+            "unit": "hits/query"
+          },
+          {
+            "name": "single_term_0.1pct@r95 shared hits/query",
+            "value": 17547.86,
+            "unit": "hits/query"
+          },
+          {
+            "name": "single_term_0.1pct@r99 shared hits/query",
+            "value": 35386.14,
+            "unit": "hits/query"
+          }
+        ],
+        "publication_id": "18238389458-buffers"
       }
     ],
     "benchmarker hackernews-vector-28m-8cpu-32gb (index build)": [
@@ -137106,6 +137625,44 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17848410717-index"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Moe",
+            "username": "mdashti",
+            "email": "mdashti@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d12d0438cff5ea9173f2dda50edd3f412aa6894f",
+          "message": "fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227)\n\n# Ticket(s) Closed\n\n- N/A. Follow-up to #7915, #7916 and #7917.\n\n## What\n\nThis PR adds a `HINT` to the warning when Top K, Join Scan or Aggregate\nScan can't run a query. An `ORDER BY` expression that isn't indexed gets\nthe index change. A text sort key with an unsupported collation gets the\n`COLLATE` to use. Most other queries get a link to request the feature.\n\n```\nWARNING:  ... Reason: ORDER BY expression upper(name) is not a sortable field of index \"items_idx\". ...\nHINT:  Recreate index \"items_idx\" and add (upper(name)::pdb.literal('alias=sort_key')) to its columns.\n\nWARNING:  JoinScan not used: DISTINCT ON is not supported (tables: i, s)\nHINT:  To request support for this query, open a GitHub issue with your SQL and index definition at ...\n```\n\n## Why\n\nThe warnings read like permanent limits, but most of them show what\nisn't supported yet.\n\n## How\n\n- The feature request is the default `HINT`, also when we aren't sure\nthat the query can be supported.\n- There is no feature request when the message already gives the fix,\nsuch as a missing `LIMIT` or a column that isn't in the index, or links\nto an issue.\n- Some messages gave the wrong reason. For example, a `LEFT JOIN`\ncondition on an unindexed column said that outer-join predicates are not\nsupported. It now says that the condition needs columnar fields.\n- Top K can't sort by `CASE` or `COALESCE`, even if they are indexed, so\nits `HINT` asks for the feature. Join Scan can, so its `HINT` shows the\nindex change.\n- The Top K docs had an old limit of 3 `ORDER BY` columns.\n\n## Tests\n\nNew `feature_request_hints` test. It recreates the indexes from the\n`HINT`s and checks the plans and the rows. It also checks that there is\nno feature request when an index change is enough.",
+          "timestamp": "2026-12-30T07:14:04Z",
+          "url": "https://github.com/paradedb/paradedb/commit/d12d0438cff5ea9173f2dda50edd3f412aa6894f"
+        },
+        "date": 1798633054991,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "hn_items_bm25_idx build time",
+            "value": 22.40954654078333,
+            "unit": "min"
+          },
+          {
+            "name": "hn_items_bm25_idx index size",
+            "value": 162553.2421875,
+            "unit": "MiB"
+          },
+          {
+            "name": "hn_items_bm25_idx peak container memory",
+            "value": 27.069847106933594,
+            "unit": "GiB"
+          }
+        ],
+        "publication_id": "18238389458-index"
       }
     ],
     "benchmarker hackernews-vector-28m-pg-vectorsearch-8cpu-32gb (latency)": [
