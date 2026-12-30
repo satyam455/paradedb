@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798623920387,
+  "lastUpdate": 1798623952358,
   "repoUrl": "https://github.com/paradedb/paradedb",
   "entries": {
     "benchmarker hn-ci (QPS)": [
@@ -126482,6 +126482,164 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17839613574-latency"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Moe",
+            "username": "mdashti",
+            "email": "mdashti@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d12d0438cff5ea9173f2dda50edd3f412aa6894f",
+          "message": "fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227)\n\n# Ticket(s) Closed\n\n- N/A. Follow-up to #7915, #7916 and #7917.\n\n## What\n\nThis PR adds a `HINT` to the warning when Top K, Join Scan or Aggregate\nScan can't run a query. An `ORDER BY` expression that isn't indexed gets\nthe index change. A text sort key with an unsupported collation gets the\n`COLLATE` to use. Most other queries get a link to request the feature.\n\n```\nWARNING:  ... Reason: ORDER BY expression upper(name) is not a sortable field of index \"items_idx\". ...\nHINT:  Recreate index \"items_idx\" and add (upper(name)::pdb.literal('alias=sort_key')) to its columns.\n\nWARNING:  JoinScan not used: DISTINCT ON is not supported (tables: i, s)\nHINT:  To request support for this query, open a GitHub issue with your SQL and index definition at ...\n```\n\n## Why\n\nThe warnings read like permanent limits, but most of them show what\nisn't supported yet.\n\n## How\n\n- The feature request is the default `HINT`, also when we aren't sure\nthat the query can be supported.\n- There is no feature request when the message already gives the fix,\nsuch as a missing `LIMIT` or a column that isn't in the index, or links\nto an issue.\n- Some messages gave the wrong reason. For example, a `LEFT JOIN`\ncondition on an unindexed column said that outer-join predicates are not\nsupported. It now says that the condition needs columnar fields.\n- Top K can't sort by `CASE` or `COALESCE`, even if they are indexed, so\nits `HINT` asks for the feature. Join Scan can, so its `HINT` shows the\nindex change.\n- The Top K docs had an old limit of 3 `ORDER BY` columns.\n\n## Tests\n\nNew `feature_request_hints` test. It recreates the indexes from the\n`HINT`s and checks the plans and the rows. It also checks that there is\nno feature request when an index change is enough.",
+          "timestamp": "2026-12-30T07:14:04Z",
+          "url": "https://github.com/paradedb/paradedb/commit/d12d0438cff5ea9173f2dda50edd3f412aa6894f"
+        },
+        "date": 1798623946702,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "paradedb (knn_top10_10pct@r90) p50 latency",
+            "value": 7.689,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_10pct@r90) p95 latency",
+            "value": 8.539,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_10pct@r90) p99 latency",
+            "value": 8.929,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_10pct@r95) p50 latency",
+            "value": 10.468,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_10pct@r95) p95 latency",
+            "value": 11.799,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_10pct@r95) p99 latency",
+            "value": 12.542,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_10pct@r99) p50 latency",
+            "value": 20.103,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_10pct@r99) p95 latency",
+            "value": 23.036,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_10pct@r99) p99 latency",
+            "value": 23.897,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r90) p50 latency",
+            "value": 7.446,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r90) p95 latency",
+            "value": 9.391,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r90) p99 latency",
+            "value": 9.874,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r95) p50 latency",
+            "value": 11.316,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r95) p95 latency",
+            "value": 14.833,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r95) p99 latency",
+            "value": 15.385,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r99) p50 latency",
+            "value": 27.258,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r99) p95 latency",
+            "value": 32.055,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r99) p99 latency",
+            "value": 33.245,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r90) p50 latency",
+            "value": 3.859,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r90) p95 latency",
+            "value": 4.43,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r90) p99 latency",
+            "value": 4.884,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r95) p50 latency",
+            "value": 7.244,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r95) p95 latency",
+            "value": 8.24,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r95) p99 latency",
+            "value": 9.471,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r99) p50 latency",
+            "value": 17.215,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r99) p95 latency",
+            "value": 19.487,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r99) p99 latency",
+            "value": 20.585,
+            "unit": "ms"
+          }
+        ],
+        "publication_id": "18229461845-latency"
       }
     ],
     "benchmarker cohere-10m-8cpu-32gb (throughput)": [
@@ -127980,6 +128138,74 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17839613574-throughput"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Moe",
+            "username": "mdashti",
+            "email": "mdashti@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d12d0438cff5ea9173f2dda50edd3f412aa6894f",
+          "message": "fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227)\n\n# Ticket(s) Closed\n\n- N/A. Follow-up to #7915, #7916 and #7917.\n\n## What\n\nThis PR adds a `HINT` to the warning when Top K, Join Scan or Aggregate\nScan can't run a query. An `ORDER BY` expression that isn't indexed gets\nthe index change. A text sort key with an unsupported collation gets the\n`COLLATE` to use. Most other queries get a link to request the feature.\n\n```\nWARNING:  ... Reason: ORDER BY expression upper(name) is not a sortable field of index \"items_idx\". ...\nHINT:  Recreate index \"items_idx\" and add (upper(name)::pdb.literal('alias=sort_key')) to its columns.\n\nWARNING:  JoinScan not used: DISTINCT ON is not supported (tables: i, s)\nHINT:  To request support for this query, open a GitHub issue with your SQL and index definition at ...\n```\n\n## Why\n\nThe warnings read like permanent limits, but most of them show what\nisn't supported yet.\n\n## How\n\n- The feature request is the default `HINT`, also when we aren't sure\nthat the query can be supported.\n- There is no feature request when the message already gives the fix,\nsuch as a missing `LIMIT` or a column that isn't in the index, or links\nto an issue.\n- Some messages gave the wrong reason. For example, a `LEFT JOIN`\ncondition on an unindexed column said that outer-join predicates are not\nsupported. It now says that the condition needs columnar fields.\n- Top K can't sort by `CASE` or `COALESCE`, even if they are indexed, so\nits `HINT` asks for the feature. Join Scan can, so its `HINT` shows the\nindex change.\n- The Top K docs had an old limit of 3 `ORDER BY` columns.\n\n## Tests\n\nNew `feature_request_hints` test. It recreates the indexes from the\n`HINT`s and checks the plans and the rows. It also checks that there is\nno feature request when an index change is enough.",
+          "timestamp": "2026-12-30T07:14:04Z",
+          "url": "https://github.com/paradedb/paradedb/commit/d12d0438cff5ea9173f2dda50edd3f412aa6894f"
+        },
+        "date": 1798623947998,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "paradedb (knn_top10_10pct@r90) QPS",
+            "value": 130.12854806838382,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (knn_top10_10pct@r95) QPS",
+            "value": 95.75292671839918,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (knn_top10_10pct@r99) QPS",
+            "value": 50.12889458701432,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r90) QPS",
+            "value": 133.2534483189633,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r95) QPS",
+            "value": 85.54067445709401,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (knn_top10_1pct@r99) QPS",
+            "value": 37.537832532932704,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r90) QPS",
+            "value": 256.9449947746423,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r95) QPS",
+            "value": 138.07966661069065,
+            "unit": "queries/s"
+          },
+          {
+            "name": "paradedb (knn_top10_unfiltered@r99) QPS",
+            "value": 65.24402098324597,
+            "unit": "queries/s"
+          }
+        ],
+        "publication_id": "18229461845-throughput"
       }
     ],
     "benchmarker cohere-10m-8cpu-32gb (buffers)": [
@@ -129478,6 +129704,74 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17839613574-buffers"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Moe",
+            "username": "mdashti",
+            "email": "mdashti@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d12d0438cff5ea9173f2dda50edd3f412aa6894f",
+          "message": "fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227)\n\n# Ticket(s) Closed\n\n- N/A. Follow-up to #7915, #7916 and #7917.\n\n## What\n\nThis PR adds a `HINT` to the warning when Top K, Join Scan or Aggregate\nScan can't run a query. An `ORDER BY` expression that isn't indexed gets\nthe index change. A text sort key with an unsupported collation gets the\n`COLLATE` to use. Most other queries get a link to request the feature.\n\n```\nWARNING:  ... Reason: ORDER BY expression upper(name) is not a sortable field of index \"items_idx\". ...\nHINT:  Recreate index \"items_idx\" and add (upper(name)::pdb.literal('alias=sort_key')) to its columns.\n\nWARNING:  JoinScan not used: DISTINCT ON is not supported (tables: i, s)\nHINT:  To request support for this query, open a GitHub issue with your SQL and index definition at ...\n```\n\n## Why\n\nThe warnings read like permanent limits, but most of them show what\nisn't supported yet.\n\n## How\n\n- The feature request is the default `HINT`, also when we aren't sure\nthat the query can be supported.\n- There is no feature request when the message already gives the fix,\nsuch as a missing `LIMIT` or a column that isn't in the index, or links\nto an issue.\n- Some messages gave the wrong reason. For example, a `LEFT JOIN`\ncondition on an unindexed column said that outer-join predicates are not\nsupported. It now says that the condition needs columnar fields.\n- Top K can't sort by `CASE` or `COALESCE`, even if they are indexed, so\nits `HINT` asks for the feature. Join Scan can, so its `HINT` shows the\nindex change.\n- The Top K docs had an old limit of 3 `ORDER BY` columns.\n\n## Tests\n\nNew `feature_request_hints` test. It recreates the indexes from the\n`HINT`s and checks the plans and the rows. It also checks that there is\nno feature request when an index change is enough.",
+          "timestamp": "2026-12-30T07:14:04Z",
+          "url": "https://github.com/paradedb/paradedb/commit/d12d0438cff5ea9173f2dda50edd3f412aa6894f"
+        },
+        "date": 1798623949086,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "knn_top10_10pct@r90 shared hits/query",
+            "value": 2558.15,
+            "unit": "hits/query"
+          },
+          {
+            "name": "knn_top10_10pct@r95 shared hits/query",
+            "value": 4558.36,
+            "unit": "hits/query"
+          },
+          {
+            "name": "knn_top10_10pct@r99 shared hits/query",
+            "value": 11006.71,
+            "unit": "hits/query"
+          },
+          {
+            "name": "knn_top10_1pct@r90 shared hits/query",
+            "value": 3890.36,
+            "unit": "hits/query"
+          },
+          {
+            "name": "knn_top10_1pct@r95 shared hits/query",
+            "value": 6600.12,
+            "unit": "hits/query"
+          },
+          {
+            "name": "knn_top10_1pct@r99 shared hits/query",
+            "value": 17146.34,
+            "unit": "hits/query"
+          },
+          {
+            "name": "knn_top10_unfiltered@r90 shared hits/query",
+            "value": 1497.62,
+            "unit": "hits/query"
+          },
+          {
+            "name": "knn_top10_unfiltered@r95 shared hits/query",
+            "value": 2919.92,
+            "unit": "hits/query"
+          },
+          {
+            "name": "knn_top10_unfiltered@r99 shared hits/query",
+            "value": 6542.99,
+            "unit": "hits/query"
+          }
+        ],
+        "publication_id": "18229461845-buffers"
       }
     ],
     "benchmarker cohere-10m-8cpu-32gb (router)": [
@@ -130593,6 +130887,59 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17839613574-router"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Moe",
+            "username": "mdashti",
+            "email": "mdashti@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d12d0438cff5ea9173f2dda50edd3f412aa6894f",
+          "message": "fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227)\n\n# Ticket(s) Closed\n\n- N/A. Follow-up to #7915, #7916 and #7917.\n\n## What\n\nThis PR adds a `HINT` to the warning when Top K, Join Scan or Aggregate\nScan can't run a query. An `ORDER BY` expression that isn't indexed gets\nthe index change. A text sort key with an unsupported collation gets the\n`COLLATE` to use. Most other queries get a link to request the feature.\n\n```\nWARNING:  ... Reason: ORDER BY expression upper(name) is not a sortable field of index \"items_idx\". ...\nHINT:  Recreate index \"items_idx\" and add (upper(name)::pdb.literal('alias=sort_key')) to its columns.\n\nWARNING:  JoinScan not used: DISTINCT ON is not supported (tables: i, s)\nHINT:  To request support for this query, open a GitHub issue with your SQL and index definition at ...\n```\n\n## Why\n\nThe warnings read like permanent limits, but most of them show what\nisn't supported yet.\n\n## How\n\n- The feature request is the default `HINT`, also when we aren't sure\nthat the query can be supported.\n- There is no feature request when the message already gives the fix,\nsuch as a missing `LIMIT` or a column that isn't in the index, or links\nto an issue.\n- Some messages gave the wrong reason. For example, a `LEFT JOIN`\ncondition on an unindexed column said that outer-join predicates are not\nsupported. It now says that the condition needs columnar fields.\n- Top K can't sort by `CASE` or `COALESCE`, even if they are indexed, so\nits `HINT` asks for the feature. Join Scan can, so its `HINT` shows the\nindex change.\n- The Top K docs had an old limit of 3 `ORDER BY` columns.\n\n## Tests\n\nNew `feature_request_hints` test. It recreates the indexes from the\n`HINT`s and checks the plans and the rows. It also checks that there is\nno feature request when an index change is enough.",
+          "timestamp": "2026-12-30T07:14:04Z",
+          "url": "https://github.com/paradedb/paradedb/commit/d12d0438cff5ea9173f2dda50edd3f412aa6894f"
+        },
+        "date": 1798623950128,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "knn_top10_unfiltered@r90 router vs flat, clusters",
+            "value": 1.348686714883898,
+            "unit": "ratio"
+          },
+          {
+            "name": "knn_top10_unfiltered@r90 adaptive on vs off, vectors probed",
+            "value": 1,
+            "unit": "ratio"
+          },
+          {
+            "name": "knn_top10_unfiltered@r95 router vs flat, clusters",
+            "value": 1.4429336959129808,
+            "unit": "ratio"
+          },
+          {
+            "name": "knn_top10_unfiltered@r95 adaptive on vs off, vectors probed",
+            "value": 0.9835890833689415,
+            "unit": "ratio"
+          },
+          {
+            "name": "knn_top10_unfiltered@r99 router vs flat, clusters",
+            "value": 1.1312707275093405,
+            "unit": "ratio"
+          },
+          {
+            "name": "knn_top10_unfiltered@r99 adaptive on vs off, vectors probed",
+            "value": 0.8261070098144345,
+            "unit": "ratio"
+          }
+        ],
+        "publication_id": "18229461845-router"
       }
     ],
     "benchmarker cohere-10m-8cpu-32gb (router detail)": [
@@ -132023,6 +132370,74 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17839613574-router-detail"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Moe",
+            "username": "mdashti",
+            "email": "mdashti@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d12d0438cff5ea9173f2dda50edd3f412aa6894f",
+          "message": "fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227)\n\n# Ticket(s) Closed\n\n- N/A. Follow-up to #7915, #7916 and #7917.\n\n## What\n\nThis PR adds a `HINT` to the warning when Top K, Join Scan or Aggregate\nScan can't run a query. An `ORDER BY` expression that isn't indexed gets\nthe index change. A text sort key with an unsupported collation gets the\n`COLLATE` to use. Most other queries get a link to request the feature.\n\n```\nWARNING:  ... Reason: ORDER BY expression upper(name) is not a sortable field of index \"items_idx\". ...\nHINT:  Recreate index \"items_idx\" and add (upper(name)::pdb.literal('alias=sort_key')) to its columns.\n\nWARNING:  JoinScan not used: DISTINCT ON is not supported (tables: i, s)\nHINT:  To request support for this query, open a GitHub issue with your SQL and index definition at ...\n```\n\n## Why\n\nThe warnings read like permanent limits, but most of them show what\nisn't supported yet.\n\n## How\n\n- The feature request is the default `HINT`, also when we aren't sure\nthat the query can be supported.\n- There is no feature request when the message already gives the fix,\nsuch as a missing `LIMIT` or a column that isn't in the index, or links\nto an issue.\n- Some messages gave the wrong reason. For example, a `LEFT JOIN`\ncondition on an unindexed column said that outer-join predicates are not\nsupported. It now says that the condition needs columnar fields.\n- Top K can't sort by `CASE` or `COALESCE`, even if they are indexed, so\nits `HINT` asks for the feature. Join Scan can, so its `HINT` shows the\nindex change.\n- The Top K docs had an old limit of 3 `ORDER BY` columns.\n\n## Tests\n\nNew `feature_request_hints` test. It recreates the indexes from the\n`HINT`s and checks the plans and the rows. It also checks that there is\nno feature request when an index change is enough.",
+          "timestamp": "2026-12-30T07:14:04Z",
+          "url": "https://github.com/paradedb/paradedb/commit/d12d0438cff5ea9173f2dda50edd3f412aa6894f"
+        },
+        "date": 1798623951197,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "knn_top10_unfiltered@r90 flat vectors probed",
+            "value": 26859.86,
+            "unit": "vectors/query"
+          },
+          {
+            "name": "knn_top10_unfiltered@r90 router vectors probed, adaptive on",
+            "value": 35858.4,
+            "unit": "vectors/query"
+          },
+          {
+            "name": "knn_top10_unfiltered@r90 router routing time",
+            "value": 0.35335251999999995,
+            "unit": "ms"
+          },
+          {
+            "name": "knn_top10_unfiltered@r95 flat vectors probed",
+            "value": 62798,
+            "unit": "vectors/query"
+          },
+          {
+            "name": "knn_top10_unfiltered@r95 router vectors probed, adaptive on",
+            "value": 88760.81,
+            "unit": "vectors/query"
+          },
+          {
+            "name": "knn_top10_unfiltered@r95 router routing time",
+            "value": 0.71138765,
+            "unit": "ms"
+          },
+          {
+            "name": "knn_top10_unfiltered@r99 flat vectors probed",
+            "value": 237285.22,
+            "unit": "vectors/query"
+          },
+          {
+            "name": "knn_top10_unfiltered@r99 router vectors probed, adaptive on",
+            "value": 221524.75,
+            "unit": "vectors/query"
+          },
+          {
+            "name": "knn_top10_unfiltered@r99 router routing time",
+            "value": 1.8017944399999999,
+            "unit": "ms"
+          }
+        ],
+        "publication_id": "18229461845-router-detail"
       }
     ],
     "benchmarker cohere-10m-8cpu-32gb (index build)": [
@@ -132751,6 +133166,39 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17839613574-index"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Moe",
+            "username": "mdashti",
+            "email": "mdashti@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d12d0438cff5ea9173f2dda50edd3f412aa6894f",
+          "message": "fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227)\n\n# Ticket(s) Closed\n\n- N/A. Follow-up to #7915, #7916 and #7917.\n\n## What\n\nThis PR adds a `HINT` to the warning when Top K, Join Scan or Aggregate\nScan can't run a query. An `ORDER BY` expression that isn't indexed gets\nthe index change. A text sort key with an unsupported collation gets the\n`COLLATE` to use. Most other queries get a link to request the feature.\n\n```\nWARNING:  ... Reason: ORDER BY expression upper(name) is not a sortable field of index \"items_idx\". ...\nHINT:  Recreate index \"items_idx\" and add (upper(name)::pdb.literal('alias=sort_key')) to its columns.\n\nWARNING:  JoinScan not used: DISTINCT ON is not supported (tables: i, s)\nHINT:  To request support for this query, open a GitHub issue with your SQL and index definition at ...\n```\n\n## Why\n\nThe warnings read like permanent limits, but most of them show what\nisn't supported yet.\n\n## How\n\n- The feature request is the default `HINT`, also when we aren't sure\nthat the query can be supported.\n- There is no feature request when the message already gives the fix,\nsuch as a missing `LIMIT` or a column that isn't in the index, or links\nto an issue.\n- Some messages gave the wrong reason. For example, a `LEFT JOIN`\ncondition on an unindexed column said that outer-join predicates are not\nsupported. It now says that the condition needs columnar fields.\n- Top K can't sort by `CASE` or `COALESCE`, even if they are indexed, so\nits `HINT` asks for the feature. Join Scan can, so its `HINT` shows the\nindex change.\n- The Top K docs had an old limit of 3 `ORDER BY` columns.\n\n## Tests\n\nNew `feature_request_hints` test. It recreates the indexes from the\n`HINT`s and checks the plans and the rows. It also checks that there is\nno feature request when an index change is enough.",
+          "timestamp": "2026-12-30T07:14:04Z",
+          "url": "https://github.com/paradedb/paradedb/commit/d12d0438cff5ea9173f2dda50edd3f412aa6894f"
+        },
+        "date": 1798623952331,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "cohere_wiki_bm25_idx build time",
+            "value": 7.7826365224666665,
+            "unit": "min"
+          },
+          {
+            "name": "cohere_wiki_bm25_idx index size",
+            "value": 45940.265625,
+            "unit": "MiB"
+          }
+        ],
+        "publication_id": "18229461845-index"
       }
     ],
     "benchmarker hackernews-vector-28m-8cpu-32gb (latency)": [
