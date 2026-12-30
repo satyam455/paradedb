@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798600482106,
+  "lastUpdate": 1798600512036,
   "repoUrl": "https://github.com/paradedb/paradedb",
   "entries": {
     "pg_search single-server.toml Performance - TPS": [
@@ -553308,6 +553308,59 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17819818785-tps"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ming",
+            "username": "rebasedming",
+            "email": "ming.ying.nyc@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "44a8a59f57067702a91f521a13d77c54c8a65e7c",
+          "message": "docs: Remove the redundant Advanced Query Functions page (#8252)\n\n## What\n\nRemove the Advanced Query Functions page and its sidebar entry.\n\n## Why\n\nThe SQL Function Reference already explains how query builders work with\n`@@@` and lists their signatures. The Regex page covers the example.\n\n## How\n\nPoint all three internal links and both the current and legacy URLs\ndirectly to the Query Builders section of the SQL Function Reference.\n\n## Tests\n\n- `mint validate` passed.\n- `mint broken-links` found no broken links.\n- `git diff --check` and the repository's pre-commit checks passed.",
+          "timestamp": "2026-12-30T02:46:09Z",
+          "url": "https://github.com/paradedb/paradedb/commit/44a8a59f57067702a91f521a13d77c54c8a65e7c"
+        },
+        "date": 1798600509356,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "Partition-pruned Base Scan - Primary - tps",
+            "value": 28.231143934907983,
+            "unit": "median tps",
+            "extra": "avg tps: 68.4149891717259, max tps: 712.8476735560716, count: 58733"
+          },
+          {
+            "name": "Partitioned Top K Base Scan - Primary - tps",
+            "value": 13.588024774197232,
+            "unit": "median tps",
+            "extra": "avg tps: 34.750396150427704, max tps: 436.307360646974, count: 58733"
+          },
+          {
+            "name": "Partitioned Writes - Primary - tps",
+            "value": 85.71931238837622,
+            "unit": "median tps",
+            "extra": "avg tps: 222.89308858176622, max tps: 996.08067471731, count: 58733"
+          },
+          {
+            "name": "Postgres Aggregate over Partitioned Base Scans - Primary - tps",
+            "value": 13.49282324098784,
+            "unit": "median tps",
+            "extra": "avg tps: 32.87446822031366, max tps: 370.99045878493865, count: 58733"
+          },
+          {
+            "name": "Postgres Join over Partitioned Base Scans - Primary - tps",
+            "value": 29.945071900806642,
+            "unit": "median tps",
+            "extra": "avg tps: 71.87883079094898, max tps: 695.3283609812978, count: 58733"
+          }
+        ],
+        "publication_id": "18206148079-tps"
       }
     ],
     "pg_search partitioned-table.toml Performance - Other Metrics": [
@@ -569550,6 +569603,95 @@ window.BENCHMARK_DATA = {
           }
         ],
         "publication_id": "17819818785-other"
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ming",
+            "username": "rebasedming",
+            "email": "ming.ying.nyc@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "44a8a59f57067702a91f521a13d77c54c8a65e7c",
+          "message": "docs: Remove the redundant Advanced Query Functions page (#8252)\n\n## What\n\nRemove the Advanced Query Functions page and its sidebar entry.\n\n## Why\n\nThe SQL Function Reference already explains how query builders work with\n`@@@` and lists their signatures. The Regex page covers the example.\n\n## How\n\nPoint all three internal links and both the current and legacy URLs\ndirectly to the Query Builders section of the SQL Function Reference.\n\n## Tests\n\n- `mint validate` passed.\n- `mint broken-links` found no broken links.\n- `git diff --check` and the repository's pre-commit checks passed.",
+          "timestamp": "2026-12-30T02:46:09Z",
+          "url": "https://github.com/paradedb/paradedb/commit/44a8a59f57067702a91f521a13d77c54c8a65e7c"
+        },
+        "date": 1798600511936,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Partition Index Sizes - Primary - partition_index_size:MB",
+            "value": 132.21875,
+            "unit": "median partition_index_size:MB",
+            "extra": "avg partition_index_size:MB: 113.00419243653482, max partition_index_size:MB: 169.21875, count: 58733"
+          },
+          {
+            "name": "Partition-pruned Base Scan - Primary - cpu",
+            "value": 13.81295,
+            "unit": "median cpu",
+            "extra": "avg cpu: 14.694257394588755, max cpu: 32.38554, count: 58733"
+          },
+          {
+            "name": "Partition-pruned Base Scan - Primary - mem",
+            "value": 88.17578125,
+            "unit": "median mem",
+            "extra": "avg mem: 83.37786266345155, max mem: 155.72265625, count: 58733"
+          },
+          {
+            "name": "Partitioned Top K Base Scan - Primary - cpu",
+            "value": 23.065834,
+            "unit": "median cpu",
+            "extra": "avg cpu: 22.089616546987944, max cpu: 36.923077, count: 58733"
+          },
+          {
+            "name": "Partitioned Top K Base Scan - Primary - mem",
+            "value": 107.921875,
+            "unit": "median mem",
+            "extra": "avg mem: 104.4295751669632, max mem: 173.92578125, count: 58733"
+          },
+          {
+            "name": "Partitioned Writes - Primary - cpu",
+            "value": 9.138506,
+            "unit": "median cpu",
+            "extra": "avg cpu: 13.326358455233528, max cpu: 32.510887, count: 58733"
+          },
+          {
+            "name": "Partitioned Writes - Primary - mem",
+            "value": 89.01953125,
+            "unit": "median mem",
+            "extra": "avg mem: 80.0208108755938, max mem: 161.34375, count: 58733"
+          },
+          {
+            "name": "Postgres Aggregate over Partitioned Base Scans - Primary - cpu",
+            "value": 23.065834,
+            "unit": "median cpu",
+            "extra": "avg cpu: 21.553780381897937, max cpu: 32.57392, count: 58733"
+          },
+          {
+            "name": "Postgres Aggregate over Partitioned Base Scans - Primary - mem",
+            "value": 101.8984375,
+            "unit": "median mem",
+            "extra": "avg mem: 98.14317580459452, max mem: 173.90625, count: 58733"
+          },
+          {
+            "name": "Postgres Join over Partitioned Base Scans - Primary - cpu",
+            "value": 22.999521,
+            "unit": "median cpu",
+            "extra": "avg cpu: 19.789698305058938, max cpu: 32.796486, count: 58733"
+          },
+          {
+            "name": "Postgres Join over Partitioned Base Scans - Primary - mem",
+            "value": 104.28515625,
+            "unit": "median mem",
+            "extra": "avg mem: 99.5454502526263, max mem: 164.2890625, count: 58733"
+          }
+        ],
+        "publication_id": "18206148079-other"
       }
     ],
     "pg_search logical-replication-multi-subscriber.toml Performance - TPS": [
