@@ -186,6 +186,28 @@
       ]
     }
   ],
+<<<<<<< HEAD
+=======
+  "group_setup": {
+    "reference__tokenizers__search-tokenizer__group-002": [
+      "reference__tokenizers__search-tokenizer__group-001"
+    ],
+    "reference__tokenizers__search-tokenizer__group-003": [
+      "reference__tokenizers__search-tokenizer__group-001"
+    ],
+    "reference__filtering-and-sorting__top-k__group-006": [
+      "reference/filtering-and-sorting/top-k.mdx::fence-038"
+    ]
+  },
+  "group_warnings": {
+    "reference__filtering-and-sorting__top-k__group-005": "cannot sort by expression",
+    "reference__filtering-and-sorting__top-k__group-007": "cannot sort by expression",
+    "reference__filtering-and-sorting__filtering__external-indexes__group-002": "table \"mock_items_geo\" has predicate not covered by the index",
+    "reference__filtering-and-sorting__filtering__external-indexes__group-004": "table \"mock_items_paths\" has predicate not covered by the index",
+    "reference__filtering-and-sorting__filtering__indexed__group-002": "table \"mock_items\" has predicate not covered by the index",
+    "reference__filtering-and-sorting__filtering__indexed__group-003": "table \"mock_items\" has predicate not covered by the index"
+  },
+>>>>>>> d12d043 (fix: show how to index an `ORDER BY` expression, or ask for a feature request (#8227))
   "sql": {
     "reference/indexing/field-types/vector.mdx::fence-019": {
       "extensions": ["vector"]
